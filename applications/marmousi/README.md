@@ -581,6 +581,15 @@ after 100 iterations with the floor of 1), in the margins more than in the core.
 the core.  A solve keeps its least-error iterate as `map_TAG_best.npy`, which takes the truth
 to find.*
 
+Two more changes with the floor of 1, neither of which moves the deepest band (1.6 to 2 km
+down, 42 m/s in all three).  Sample points 400 m apart in the place of 800 (`--psf-step 8
+--psf-teeth 2`: 440 of them, 4 in depth, eight combs) follow the same path to the same model
+(0.159 after 87 iterations): with this floor the operator's worth is its size and its damping,
+not the detail of its kernels.  A record of 6 s in the place of 4 (`--record 6`) reaches 0.152
+after 100 iterations, still falling, at 1.5 times the cost of an iteration; its gain is between
+0.8 and 1.6 km (21.0 to 18.8 m/s at 1.2 to 1.6 km).  What is left at the bottom is the band's
+resolution of thin fast layers at 2 km, not the solver's.
+
 **Weak scaling of the sweeps.**  `scale.py --check --overlap-both` gives every rank the same
 block and times the three sweeps (one field forward; two fields forward, as a Hessian
 product's incremental solve; two fields backward, as an adjoint solve) over 100 steps, with
