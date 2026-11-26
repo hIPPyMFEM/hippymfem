@@ -133,17 +133,24 @@ class GrowingLowRank:
         state = os.path.join(folder, "state.json")
         if os.path.exists(state):
             st = COMM.bcast(json.load(open(state)) if RANK == 0 else None)
+            qs, bqs = [self.Q], [self.BQ]                     # stacked once: a block at a time copies it all every time
             for b in range(st["blocks"]):
                 q = np.load(os.path.join(folder, "Q_r%03d_b%03d.npy" % (RANK, b)))
                 bq = np.load(os.path.join(folder, "BQ_r%03d_b%03d.npy" % (RANK, b)))
                 if q.shape[1] != template.local_size:
                     raise RuntimeError("the saved basis was made with another partition")
-                self.Q = np.vstack([self.Q, q])
-                self.BQ = np.vstack([self.BQ, bq])
-            self.T = np.load(os.path.join(folder, "T.npy")) if RANK == 0 else None
+                qs.append(q)
+                bqs.append(bq)
+            self.Q, self.BQ = np.vstack(qs), np.vstack(bqs)
+            del qs, bqs
             # its leading block: the projection onto the columns that were read (a run
-            # killed between the two files leaves T one block ahead)
-            self.T = COMM.bcast(self.T)[:self.Q.shape[0], :self.Q.shape[0]]
+            # killed between the two files leaves T one block ahead).  Sent as a buffer: a
+            # pickled message is limited to 2 GB, which T passes at 16 400 columns
+            n0 = self.Q.shape[0]
+            T = np.ascontiguousarray(np.load(os.path.join(folder, "T.npy"))[:n0, :n0]) if RANK == 0 else np.empty((n0, n0))
+            if COMM.size > 1:
+                COMM.Bcast(T, root=0)
+            self.T = T
             self.history = st["history"]
             say("lowrank: resumed with %d columns in %d blocks" % (self.Q.shape[0], st["blocks"]))
 

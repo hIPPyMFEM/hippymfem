@@ -321,6 +321,33 @@ def scatter_derived(plans, chunks, derive):
             for k, p in plans.items()}
 
 
+#: the slots of the boundary groups' entries in a block's accumulator, by the pattern, its
+#: true-dof target and the two groups' tables (which hold their dofs and live as long as their
+#: batches): the same every assembly of a Newton solve, and a ``searchsorted`` of every entry
+#: against the whole pattern to find (half a minute an assembly for 55 000 faces of 81 x 81
+#: entries).  Bounded by the entries it holds.
+_BOUNDARY_SLOTS = {}
+_BOUNDARY_SLOTS_MAX = 2 * 10 ** 9
+
+
+def _boundary_slots(p, tt, tr, shape):
+    key = (id(p.pattern), id(p.tpat), id(tt), id(tr))
+    hit = _BOUNDARY_SLOTS.get(key)
+    if hit is not None and hit[0] is p.pattern and hit[1] is p.tpat and hit[2] is tt and hit[3] is tr:
+        return hit[4]
+    rows = np.broadcast_to(tt.edofs[:, :, None], shape).reshape(-1)
+    cols = np.broadcast_to(tr.edofs[:, None, :], shape).reshape(-1)
+    slots = p.pattern.slots_of(rows, cols)
+    if p.tpat is not None:
+        slots = p.tpat.tslot[slots]
+    if sum(h[4].size for h in _BOUNDARY_SLOTS.values()) + slots.size > _BOUNDARY_SLOTS_MAX:
+        _BOUNDARY_SLOTS.clear()
+    # the objects themselves are kept with the slots, so that an id taken over by a new
+    # object cannot return another's slots
+    _BOUNDARY_SLOTS[key] = (p.pattern, p.tpat, tt, tr, slots)
+    return slots
+
+
 def add_boundary_entries(p, acc, boundary):
     """Add a boundary residual's element matrices into a domain block's accumulator.
 
@@ -346,16 +373,11 @@ def add_boundary_entries(p, acc, boundary):
             continue
         m = np.asarray(m, dtype=np.float64)
         shape = (int(tt.group.ne), int(tt.nd_total), int(tr.nd_total))
-        rows = np.broadcast_to(tt.edofs[:, :, None], shape).reshape(-1)
-        cols = np.broadcast_to(tr.edofs[:, None, :], shape).reshape(-1)
         vals = m.reshape(-1)
         if tt.signs.min() < 0 or tr.signs.min() < 0:
             vals = vals * np.broadcast_to(tt.signs[:, :, None] * tr.signs[:, None, :],
                                           shape).reshape(-1)
-        slots = p.pattern.slots_of(rows, cols)
-        if p.tpat is not None:
-            slots = p.tpat.tslot[slots]
-        np.add.at(acc, slots, vals)
+        np.add.at(acc, _boundary_slots(p, tt, tr, shape), vals)
     if p.zero is not None and len(p.zero):
         acc[p.zero] = 0.0
     return acc

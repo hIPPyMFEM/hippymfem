@@ -74,6 +74,37 @@ def boundary_marker(mesh, bdr_attributes="all"):
     return m
 
 
+#: Quadrature "degrees" at and below this one stand for the Gauss-Lobatto rule at the nodes of
+#: an H1 element (:func:`nodal_rule`): a boundary term integrated with it couples no two nodes
+#: (a lumped penalty or boundary mass).
+NODAL_RULE = -100
+_LOBATTO = None
+
+
+def nodal_rule(order):
+    """The quadrature "degree" that stands for the Gauss-Lobatto rule of ``order + 1`` points
+    an axis: the nodes of the faces of an H1 space of that order (MFEM's default basis), on
+    segments, squares and cubes.  It is exact to degree ``2 order - 1``."""
+    return NODAL_RULE - int(order)
+
+
+def boundary_rule(geom, degree):
+    """MFEM's rule of ``degree`` on the face geometry ``geom``, or for a :func:`nodal_rule`
+    the Gauss-Lobatto rule at the nodes (the rules are kept for the life of the process)."""
+    global _LOBATTO
+    degree = int(degree)
+    if degree > NODAL_RULE:
+        return mfem.IntRules.Get(geom, degree)
+    order = NODAL_RULE - degree
+    if order < 1:
+        raise ValueError("nodal_rule(order) is for an order of at least 1")
+    if int(geom) not in (int(mfem.Geometry.SEGMENT), int(mfem.Geometry.SQUARE), int(mfem.Geometry.CUBE)):
+        raise NotImplementedError("the nodal rule is for segments, squares and cubes")
+    if _LOBATTO is None:
+        _LOBATTO = mfem.IntegrationRules(0, mfem.Quadrature1D.GaussLobatto)
+    return _LOBATTO.Get(geom, 2 * order - 1)
+
+
 class BoundaryGroup(KeepAlive):
     """Face quadrature data for boundary elements sharing one geometry pair.
 
@@ -109,7 +140,7 @@ class BoundaryGroup(KeepAlive):
         bdr_elems = np.asarray(bdr_elems, dtype=np.int64)
         self.geom = (int(geom) if geom is not None
                      else int(mesh.GetBdrElementGeometry(int(bdr_elems[0]))))
-        self.ir = mfem.IntRules.Get(self.geom, int(quadrature_degree))
+        self.ir = boundary_rule(self.geom, quadrature_degree)
         self.nq = self.ir.GetNPoints()
         self.w = np.array([self.ir.IntPoint(q).weight for q in range(self.nq)])
         self.keep(mesh, self.ir)

@@ -44,7 +44,7 @@ import mfem.par as mfem
 from mpi4py import MPI
 
 import hippymfem as hm
-from hippymfem.common.linalg import scipy_to_hypre
+from hippymfem.common.linalg import scipy_to_hypre, take_ownership
 from hippymfem.common.parvector import ParVector, allreduce
 from hippymfem.fem.kernel import _chunk_slices, device
 
@@ -316,7 +316,8 @@ class ColumnStokes:
     Parameters
     ----------
     rtol, maxit, restart : of FGMRES
-    damping : of the solves on the columns in the velocity's two-level method (one sweep)
+    damping : of the solves on the columns in the velocity's two-level method (one sweep); less
+        where their largest eigenvalue on the velocity block asks for it (``damping_now``)
     sweeps, smooth_range : Chebyshev steps of the solves on the columns before and after the
         collapsed problem, and the part of the spectrum they take down (see ``smooth``)
     patch_bytes : device memory for the patches of the Schur complement inverted at a time
@@ -327,6 +328,17 @@ class ColumnStokes:
     coarse_rtol, coarse_maxit : of the conjugate gradients on the collapsed problem
     coarse, coarse_fill : their preconditioner, "ilu" (every rank's part factorized
         incompletely, with this level of fill) or "amg"
+    augment : the corrections of the last ``augment`` cycles are search directions of the next
+        (LGMRES; 0: restarted FGMRES as it is)
+    deflate : flexible GCRO with deflated restarting, keeping this many harmonic Ritz vectors of the smallest
+        harmonic Ritz values between the cycles of a solve (``_fgcrodr``; 0: FGMRES; a solve that needs no restart
+        is FGMRES's)
+    deflate_recycle : and between solves, the space renewed at the end of each (GCRO-DR's recycling; at 10 km the
+        vectors of the short, loose solves of a Newton iteration made the next solves slower: 463 FGMRES iterations
+        in a forward solve against 344 without)
+    coarse_frame : "bed": on the columns whose own block of the collapsed problem is the
+        penalty on the normal velocity (the grounded ones), the collapsed problem on the two
+        velocities along the bed alone (``_bed_frame``); "xyz": on u, v and w
     chunk : elements in one launch of a pass
     forcing, rtol_loose : in a Newton solve, the tolerance of the linear solves chosen step by
         step between ``rtol_loose`` and ``rtol`` (the adjoint and incremental solves use ``rtol``)
@@ -338,8 +350,12 @@ class ColumnStokes:
     matrix_free = True
 
     def __init__(self, problem, rtol=1e-6, maxit=300, restart=40, damping=0.6, sweeps=1, smooth_range=30.0, patch_bytes=2e9, schur_every=1,
-                 coarse_rtol=1e-2, coarse_maxit=20, coarse="ilu", coarse_fill=1, chunk=65536, verbose=None,
-                 forcing=False, rtol_loose=1e-2, probe_bytes=4e9, wait=False):
+                 coarse_rtol=1e-2, coarse_maxit=20, coarse="ilu", coarse_fill=1, coarse_krylov="cg", chunk=65536, verbose=None,
+                 forcing=False, rtol_loose=1e-2, probe_bytes=4e9, wait=False, coarse_frame="xyz", augment=0, deflate=0,
+                 deflate_recycle=False, setup_every=1, reuse_rate=0.5, reuse_drift=0.02, collapsed=True):
+        #: whether ``factorize`` makes the collapsed problem and its multigrid (False: a level of
+        #: ``multilevel.TwoLevelStokes`` above the coarsest, whose preconditioner does not use it)
+        self.use_collapsed = bool(collapsed)
         self._kernel_folders = _private_kernel_cache(problem.comm)
         import cupy as cp
 
@@ -363,12 +379,46 @@ class ColumnStokes:
         self._power, self.lmax = None, None
         self.coarse_rtol, self.coarse_maxit = coarse_rtol, coarse_maxit
         self.coarse_solver, self.coarse_fill = coarse, int(coarse_fill)
+        #: the Krylov method of the collapsed problem on several ranks ("none": ``coarse_maxit`` cycles
+        #: of its preconditioner, a linear operator): conjugate gradients, or GMRES,
+        #: which an incomplete factorization that is not positive definite does not break (with the
+        #: shelves on a 5 km mesh the conjugate gradients stopped after one iteration, a correction
+        #: of no use, and FGMRES made no headway in 300 iterations)
+        self.coarse_krylov = coarse_krylov
+        if coarse_frame not in ("xyz", "bed"):
+            raise ValueError("coarse_frame is 'xyz' or 'bed'")
+        self.coarse_frame, self._frame = coarse_frame, None
+        #: the corrections of this many cycles before are among the directions of a cycle (its last
+        #: ones), as in LGMRES: what a restart forgets of the few modes that the preconditioner
+        #: leaves (at 2 km, eight eigenvalues below 0.3, the smallest 0.007) comes back with them
+        self.augment = int(augment)
+        #: flexible GCRO with deflated restarting (``_fgcrodr``): the vectors kept between cycles, and between the
+        #: solves of a Newton iteration (``_defl_U`` where the solution lives, ``_defl_Ut`` the same combinations of
+        #: the Arnoldi vectors, where the residual lives; their images taken again with the new operator)
+        self.deflate, self.deflate_recycle = int(deflate), bool(deflate_recycle)
+        self._defl_U = self._defl_Ut = None
         self.chunk = int(chunk)
         self.verbose = pb.verbose if verbose is None else (verbose and comm.rank == 0)
         self.iterations, self.coarse_its, self.probes = [], [], 0
         self.block_dtype, self.patch_bytes, self.probe_bytes = cp.float32, float(patch_bytes), float(probe_bytes)
         self._rowdot = cp.ReductionKernel("T x, T y", "T z", "x * y", "a + b", "z = a", "0", "rowdot")
         self.Be, self.pmid, self.factorizations, self.schur_every = None, None, 0, max(1, int(schur_every))
+        #: the preconditioner kept for up to ``setup_every`` linearization points of one stage (1: made anew at every
+        #: one, as before 2026-11-24): only while the velocity has moved by at most ``reuse_drift`` (relative, l2)
+        #: since the set-up and the last solve's fall per iteration, log(rel) / its, was at least ``reuse_rate`` of
+        #: the first's after the set-up (``_may_reuse``).  A solve with a kept preconditioner stops
+        #: at twice the first's iterations and 10 more; if it has not converged by then, the preconditioner is made
+        #: anew at the same point and the solve goes on from where it stopped (``solve``).  The Jacobian itself is
+        #: always the current point's: only the columns' blocks, the collapsed problem's multigrid and the Schur
+        #: patches are kept.  (At 10 km from rest, keeping it after any converged solve sent two solves of the
+        #: continuation's early steps, where the residual falls 3 to 150 times a step, to the cap of 300.)
+        self.setup_every, self.reuse_rate, self.reuse_drift = max(1, int(setup_every)), float(reuse_rate), float(reuse_drift)
+        self._u_build, self._drift = None, None
+        self.rates, self.reused, self.reuse_fallbacks, self.columns = [], 0, 0, None
+        self._since_build, self._ref, self._built_eps2, self._bnorms = None, None, None, []
+        self._stash, self._reused_now, self._force_build = None, False, False
+        #: a coarse space of the preconditioner (``set_coarse_modes``)
+        self._modes = self._AZ = self._Einv = None
         self.times = {"setup": 0.0, "solve": 0.0, "blocks": 0.0, "collapsed": 0.0, "probe": 0.0,
                       "passes": 0.0, "coarse": 0.0, "schur": 0.0, "columns": 0.0, "exchange": 0.0,
                       "orthogonalization": 0.0}
@@ -398,13 +448,28 @@ class ColumnStokes:
         self.nd = tu.nd
         self.eu = jnp.asarray(cu.element_places(tu.edofs, 3).astype(np.int32))
         self.ep = jnp.asarray(cq.element_places(tp.edofs).astype(np.int32))
-        # the bed and the land margins: faces, with the dofs of the element behind each
-        self.bgk = [gk for gk in pb.base_kernel.group_kernels if int(gk.group.ne)]
-        self.bslot = {g_: i for i, g_ in enumerate(g_ for g_, gk in enumerate(pb.base_kernel.group_kernels) if int(gk.group.ne))}
+        # the bed and the land margins, and the shelves' base: faces, with the dofs of the element
+        # behind each, kernel after kernel (pb.state_boundaries)
+        self.bkernels = [bk for _, bk in getattr(pb, "state_boundaries", [(None, pb.base_kernel)])]
+        self.bgk, self.bslot = [], {}
+        for ki, K in enumerate(self.bkernels):
+            for g_, gk in enumerate(K.group_kernels):
+                if int(gk.group.ne):
+                    self.bslot[(ki, g_)] = len(self.bgk)
+                    self.bgk.append(gk)
         self.bk = [_kernels(gk, False) for gk in self.bgk]
         self.beu = [jnp.asarray(cu.element_places(gk.tables[U].edofs, 3).astype(np.int32)) for gk in self.bgk]
         self._structure(tu.edofs, [gk.tables[U].edofs for gk in self.bgk])
         self._check_layout()
+        # the columns that float: no friction holds their horizontal motion, and their blocks
+        # would be singular in it (the motion that does not change along the column, which is
+        # the collapsed problem's).  The blocks of the preconditioner get a shift on the
+        # horizontal velocity of their lowest node instead, ``float_shift`` of its diagonal
+        self.float_cols = None
+        if getattr(pb, "has_shelves", False):
+            xy = np.column_stack((origin[0] + step / pb.order * cu.ix[:cu.nco], origin[1] + step / pb.order * cu.iy[:cu.nco]))
+            self.float_cols = cp.asarray(pb.floating_points(xy))
+        self.float_shift = 0.5
         self.t_init = time.time() - t0
         self.times["setup"] += self.t_init
 
@@ -602,16 +667,33 @@ class ColumnStokes:
         import cupyx
 
         cp, pb, cu = self.cp, self.pb, self.cu
+        if self.deflate:
+            # a solve with deflation leaves CuPy's pool larger and in pieces that the set-up's temporaries (0.5 GB a
+            # process at 2 km) do not fit: with eight processes on a card the set-up then ran out of memory (job 7882)
+            cp.get_default_memory_pool().free_all_blocks()
         u, p, m3, eps2 = state
         loc = pb._loc(u, p, m3)
         self.params = (jnp.asarray(float(eps2)),)
         self.dofs = self.gk.gather(loc)
-        self.bdofs = [gk.gather(loc) for gk in self.bgk]
+        self.bdofs = [gk.gather(loc) for gk in self.bgk]           # every kernel's groups, in self.bgk's order
+        self._stash = state
+        if self._may_reuse(eps2, u):
+            # the Jacobian (dofs, params) is this point's; the preconditioner an earlier point's
+            self.reused += 1
+            self._reused_now = True
+            self.times["setup"] += time.time() - t_all
+            if self.verbose:
+                print("      preconditioner: kept from the set-up %d solve(s) ago (fall per iteration %.3f, first after "
+                      "it %.3f; the velocity moved by %.2e since)" % (self._since_build, self.rates[-1], self._ref[1],
+                                                                     self._drift), flush=True)
+            if self._modes is not None:
+                self._modes_setup()
+            return self
         L, nd, nf, per = cu.L, self.nd, self.nf, self.per_line
         # --- one pass over the element matrices of the velocity block
         t0 = time.time()
         band = cp.zeros(cu.ncl * L * 5 * 9)
-        cells = cp.zeros((self.ncell, 3 * nf, 3 * nf))
+        cells = cp.zeros((self.ncell, 3 * nf, 3 * nf)) if self.use_collapsed else None
 
         def take(Ae, geom, a, b):
             ecol, elev, ecell = (g_[a:b] for g_ in geom)
@@ -619,6 +701,8 @@ class ColumnStokes:
             la, lb = elev[:, self._pa], elev[:, self._pb]
             tgt = ((ecol[:, self._pa].astype(cp.int64) * L + la) * 5 + (lb - la + 2)) * 9 + self._cc[None, :]
             cupyx.scatter_add(band, tgt.ravel(), vals.ravel())
+            if cells is None:
+                return
             n = Ae.shape[0]
             C = Ae.reshape(n, 3, nd, 3, nd)[:, :, self.by_line][:, :, :, :, self.by_line]
             C = C.reshape(n, 3, nf, per, 3, nf, per).sum(axis=(3, 6))          # (n, 3, nf, 3, nf)
@@ -626,19 +710,41 @@ class ColumnStokes:
 
         for g_, a, b, Ae in pb.kernel.element_matrix_chunks(V, U, loc, params=(eps2,)):
             take(cp.from_dlpack(Ae), self.geom[0], a, b)
-        for g_, a, b, Ae in pb.base_kernel.element_matrix_chunks(V, U, loc):
-            take(cp.from_dlpack(Ae), self.geom[1 + self.bslot[g_]], a, b)
+        for ki, K in enumerate(self.bkernels):
+            for g_, a, b, Ae in K.element_matrix_chunks(V, U, loc):
+                if (ki, g_) in self.bslot:
+                    take(cp.from_dlpack(Ae), self.geom[1 + self.bslot[(ki, g_)]], a, b)
         band = cu.reduce(band.reshape(cu.ncl, L * 45))[:cu.nco].reshape(cu.nco, L, 5, 3, 3)
+        #: every owned column's 3 x 3 block of its lowest node: on a grounded column mostly the penalty on the
+        #: normal velocity (its largest eigenvector the bed's normal; multilevel.TwoLevelStokes takes it from here)
+        self.bed_block = band[:, 0, 2].copy()
+        if self.float_cols is not None and bool(self.float_cols.any()):
+            fc = self.float_cols
+            for c in (0, 1):
+                band[fc, 0, 2, c, c] *= 1.0 + self.float_shift
+        self._diag = bool(os.environ.get("HM_KRYLOV_DIAG"))
+        if self._diag:
+            self._diag_u = cp.ascontiguousarray(band[:, :, 2][:, :, [0, 1, 2], [0, 1, 2]]).ravel()
         self.columns = ColumnBlocks(band, cp)
         band = None                                           # the factors hold what is needed of it
-        if self.sweeps > 1:
-            self.lmax = self._largest()
+        # the largest eigenvalue of the columns' solves on the velocity block: the Chebyshev steps'
+        # interval, and the most that one sweep may be damped by.  A sweep of damping w takes a
+        # mode of eigenvalue mu by 1 - w mu: past mu = 2 / w it grows, and the two-level method
+        # then has negative eigenvalues (at 2 km with the consistent penalty: mu to 4.9 against
+        # 3.33, Ritz values of the preconditioned system to -0.16, FGMRES stalled at 0.5)
+        self.lmax = self._largest()
+        self.damping_now = min(self.damping, 1.8 / (1.05 * self.lmax))
+        if self.verbose and (self._diag or self.damping_now < self.damping):
+            print("      largest eigenvalue of the columns' solves on the velocity block: %.2f%s"
+                  % (self.lmax, "" if self.damping_now == self.damping else
+                     "; the sweep's damping %.2f, not %.2f" % (self.damping_now, self.damping)), flush=True)
         self.settle()
         t_blocks = time.time() - t0
         self.times["blocks"] += t_blocks
         # --- the collapsed problem
         t0 = time.time()
-        self._collapsed(cp.asnumpy(cells))
+        if cells is not None:
+            self._collapsed(cp.asnumpy(cells))
         cells = None
         t_coll = time.time() - t0
         self.times["collapsed"] += t_coll
@@ -649,8 +755,13 @@ class ColumnStokes:
         if self.pmid is None or self.factorizations % self.schur_every == 0:
             self._probe()
         self.factorizations += 1
+        self._since_build, self._ref, self._built_eps2, self._reused_now = 0, None, float(eps2), False
+        if self.setup_every > 1:
+            self._u_build = np.array(u.array, copy=True)
         self.settle()
         self.times["probe"] += time.time() - t0
+        if self._diag:
+            self._diag_weights()
         if self.wait:
             self.pool_peak = max(self.pool_peak, cp.get_default_memory_pool().total_bytes())
         cp.get_default_memory_pool().free_all_blocks()
@@ -658,7 +769,34 @@ class ColumnStokes:
         if self.verbose:
             print("      preconditioner: %.1f s (columns and collapsed matrix %.1f s, its factorization %.1f s, "
                   "Schur patches %.1f s)" % (time.time() - t_all, t_blocks, t_coll, time.time() - t0), flush=True)
+        if self._modes is not None:
+            self._modes_setup()
         return self
+
+    def _may_reuse(self, eps2, u):
+        """Whether ``factorize`` may keep the preconditioner it made last: ``setup_every`` > 1, the same stage of
+        the continuation (strain-rate floor), fewer than ``setup_every`` solves since the set-up, the last solve
+        neither cut short nor slow (its fall of the residual per iteration, log, at least ``reuse_rate`` of the
+        first solve's after the set-up), and the velocity ``u`` within ``reuse_drift`` (relative, l2) of the set-up's.
+        The same answer on every rank (the counts, falls and norms are global).  At 10 km from rest, a test on the
+        residual's fall instead kept the preconditioner where the velocity still moved by tens of percent."""
+        if self.setup_every <= 1 or self.columns is None or self._since_build is None or self._ref is None:
+            return False
+        if self._force_build or self._built_eps2 != float(eps2) or self.timed_out:
+            return False
+        if self._since_build < 1 or self._since_build >= self.setup_every or self.iterations[-1] >= self.maxit:
+            return False
+        fresh, last = self._ref[1], self.rates[-1]
+        if not (last <= 0.0 if fresh >= 0.0 else last <= self.reuse_rate * fresh):
+            return False
+        # the point has not moved far since the set-up: the velocity's relative change (l2, over the ranks)
+        if self._u_build is None:
+            return False
+        du = np.asarray(u.array) - self._u_build
+        d2 = self.comm.allreduce(float(du @ du))
+        n2 = self.comm.allreduce(float(self._u_build @ self._u_build))
+        self._drift = float(np.sqrt(d2 / n2)) if n2 > 0.0 else np.inf
+        return self._drift <= self.reuse_drift
 
     def _collapsed(self, cells):
         """The velocity block on the velocities that do not change along a column, as a
@@ -666,6 +804,7 @@ class ColumnStokes:
         import scipy.sparse as sp
 
         comm, cu, nf = self.comm, self.cu, self.nf
+        tt = [time.time()]                                       # the steps' clocks (``_steps``)
         N = 3 * int(cu.starts[-1])
         rows = (cu.gcol[self.cell_cols][:, :, None] * 3 + np.arange(3)[None, None, :]).reshape(self.ncell, 3 * nf)
         I = np.repeat(rows, 3 * nf, axis=1).ravel()
@@ -673,6 +812,7 @@ class ColumnStokes:
         lo, hi = 3 * cu.c0, 3 * (cu.c0 + cu.nco)
         mine = (I >= lo) & (I < hi)
         A = sp.csr_matrix((cells.ravel()[mine], (I[mine] - lo, J[mine])), shape=(3 * cu.nco, N))
+        tt.append(time.time())
         # rows of columns that other ranks own go to them
         out = [None] * comm.size
         if not mine.all():
@@ -685,7 +825,9 @@ class ColumnStokes:
             if got is not None:
                 A = A + sp.csr_matrix((got[2], (got[0] - lo, got[1])), shape=A.shape)
         A.sum_duplicates()
+        tt.append(time.time())
         self._Ac_scipy_nnz = comm.allreduce(A.nnz)
+        self._dump_collapsed(A)
         if self.coarse_solver == "direct":
             # one rank: the collapsed problem (three unknowns per column, a 2D matrix) factorized on the
             # card.  The incomplete factorization on the host takes most of an iteration's time once the
@@ -700,7 +842,18 @@ class ColumnStokes:
             self._coarse_direct.factorize_csr(A.shape[0], A.indptr, A.indices, A.data)
             self._coarse = None
             return
+        nc = 3
         Ac = scipy_to_hypre(A)
+        tt.append(time.time())
+        self._frame = None
+        self._bf_tt = None
+        if self.coarse_frame == "bed":
+            Ac, self._frame = self._bed_frame(A, Ac)
+        tt.append(time.time())
+        self._steps("collapsed problem", tt, ["local rows", "rows from other ranks", "to hypre", "frame of the bed"])
+        if self._bf_tt is not None:
+            self._steps("  frame of the bed", self._bf_tt,
+                        ["blocks", "eigenvectors", "P", "P to hypre", "P^T A P", "diagonal", "sum"])
         if self.coarse_solver == "ilu":
             # the bed holds every column (friction, and the penalty on the normal velocity): the
             # problem is close to local, and an incomplete factorization of each rank's part
@@ -708,16 +861,120 @@ class ColumnStokes:
             amg = mfem.HypreILU()
             amg.SetLevelOfFill(self.coarse_fill)
         else:
+            # the three unknowns as three functions, and one level of aggressive coarsening: at 2 km on
+            # 64 ranks in the frame of the bed the same GMRES iterations as without it, 26 % less time
             amg = mfem.HypreBoomerAMG(Ac)
             amg.SetPrintLevel(0)
-            amg.SetSystemsOptions(3, False)
-        pcg = mfem.HyprePCG(Ac)
+            amg.SetSystemsOptions(nc, False)
+            amg.SetAggressiveCoarsening(1)
+        if self.coarse_krylov == "none":
+            # ``coarse_maxit`` cycles of the preconditioner alone: the same linear operator at every
+            # application, which a Krylov method inside FGMRES is not
+            if self.coarse_solver == "ilu":
+                amg.SetOperator(Ac)
+            amg.SetMaxIter(self.coarse_maxit)
+            amg.SetTol(0.0)
+            amg.SetErrorMode(mfem.HypreSolver.IGNORE_HYPRE_ERRORS)
+            self._coarse = (Ac, amg, amg)
+            self._cb, self._cx = ParVector(comm, nc * cu.nco), ParVector(comm, nc * cu.nco)
+            return
+        if self.coarse_krylov == "gmres":
+            pcg = mfem.HypreGMRES(Ac)
+            pcg.SetKDim(min(50, max(self.coarse_maxit, 1)))
+        else:
+            pcg = mfem.HyprePCG(Ac)
         pcg.SetTol(self.coarse_rtol)
         pcg.SetMaxIter(self.coarse_maxit)
         pcg.SetPrintLevel(0)
         pcg.SetPreconditioner(amg)
         self._coarse = (Ac, amg, pcg)
-        self._cb, self._cx = ParVector(comm, 3 * cu.nco), ParVector(comm, 3 * cu.nco)
+        self._cb, self._cx = ParVector(comm, nc * cu.nco), ParVector(comm, nc * cu.nco)
+
+    def _bed_frame(self, A, Ac, ratio=30.0):
+        """The collapsed problem on the velocities along the bed, where the bed holds the column.
+
+        On a grounded column the penalty on the normal velocity at the bed is most of the
+        column's own 3 x 3 block, ``D``, and it ties w to the horizontal velocity: the rows
+        of u and v couple to w more than to the u and v around them (98 % of their
+        off-diagonal at 2 km), which multigrid on the three unknowns one by one does not see
+        (a V-cycle took the residual down by 0.92 there).  Where the largest eigenvalue of
+        ``D`` is ``ratio`` times the next and its direction ``n`` within 60 degrees of the
+        vertical, the column's unknowns are taken in the frame (t1, t2, n), t1 along x in the
+        plane normal to ``n``, and ``n`` is left to the solves on the columns, which take it
+        up exactly: ``P^T A P`` (hypre's triple product, which brings the neighbours' frames)
+        with ``D``'s largest eigenvalue on the diagonal in ``n``'s place.  Returns that matrix
+        and every owned column's ``P`` (``coarse`` takes the residual and the correction
+        through it)."""
+        import scipy.sparse as sp
+
+        tt = [time.time()]
+        n = A.shape[0]
+        ncol = n // 3
+        lo = 3 * self.cu.c0
+        L = A[:, lo:lo + n].tocoo()
+        k = (L.row // 3) == (L.col // 3)
+        D = np.zeros((ncol, 3, 3))
+        np.add.at(D, (L.row[k] // 3, L.row[k] % 3, L.col[k] % 3), L.data[k])
+        tt.append(time.time())
+        w, V = np.linalg.eigh(D)
+        nrm = V[:, :, 2] * np.where(V[:, 2, 2] < 0, -1.0, 1.0)[:, None]
+        rot = (w[:, 2] > ratio * np.maximum(w[:, 1], 1e-300)) & (np.abs(nrm[:, 2]) > 0.5)
+        t1 = np.array([1.0, 0.0, 0.0])[None, :] - nrm[:, :1] * nrm
+        t1 /= np.linalg.norm(t1, axis=1, keepdims=True)
+        t2 = np.cross(nrm, t1)
+        P = np.tile(np.eye(3), (ncol, 1, 1))
+        P[rot] = np.stack([t1[rot], t2[rot], np.zeros((int(rot.sum()), 3))], axis=2)
+        tt.append(time.time())
+        c = np.arange(ncol)[:, None, None]
+        rows = np.broadcast_to(3 * c + np.arange(3)[None, :, None], (ncol, 3, 3))
+        cols = np.broadcast_to(lo + 3 * c + np.arange(3)[None, None, :], (ncol, 3, 3))
+        Pm = sp.csr_matrix((P.ravel(), (rows.ravel(), cols.ravel())), shape=A.shape)
+        Pm.eliminate_zeros()
+        tt.append(time.time())
+        Ph = scipy_to_hypre(Pm)
+        tt.append(time.time())
+        # PyMFEM leaves RAP's and ParAdd's results to nobody (thisown False): a collapsed matrix
+        # leaked twice a linearization point, 0.7 GB a rank at 2 km, until a node's memory ran out
+        At = take_ownership(mfem.RAP(Ac, Ph))
+        tt.append(time.time())
+        e = np.zeros(n)
+        e[3 * np.nonzero(rot)[0] + 2] = w[rot, 2]
+        Eh = scipy_to_hypre(sp.csr_matrix((e, (np.arange(n), lo + np.arange(n))), shape=A.shape))
+        tt.append(time.time())
+        out = take_ownership(mfem.ParAdd(At, Eh))
+        tt.append(time.time())
+        self._bf_tt = tt
+        self.frame_columns = self.comm.allreduce(int(rot.sum()))
+        return out, P
+
+    def _steps(self, what, tt, names):
+        """With ``verbose``: the seconds of every step between the clocks ``tt`` on the
+        slowest and the fastest rank (a slow step on one rank is a wait on the others)."""
+        d = np.diff(np.asarray(tt, dtype=np.float64))
+        hi, lo_ = np.empty_like(d), np.empty_like(d)
+        self.comm.Allreduce(d, hi, op=MPI.MAX)
+        self.comm.Allreduce(d, lo_, op=MPI.MIN)
+        if self.verbose:
+            print("      %s: %s (seconds, slowest / fastest rank)"
+                  % (what, ", ".join("%s %.1f / %.1f" % (n, a, b) for n, a, b in zip(names, hi, lo_))), flush=True)
+
+    def _dump_collapsed(self, A):
+        """With ``HM_DUMP_COLLAPSED=<folder>``: the collapsed matrix of the first linearization
+        point, every rank's rows with their columns' places on the lattice and whether they
+        float, and the right-hand sides of its first four solves (``coarse``), for trying
+        preconditioners on the matrix away from the GPUs (``coarse_bench.py``)."""
+        folder = os.environ.get("HM_DUMP_COLLAPSED")
+        if not folder or getattr(self, "_dumped", False):
+            return
+        self._dumped, self._dump_rhs, self._dump_folder = True, 4, folder
+        cu, comm = self.cu, self.comm
+        if comm.rank == 0:
+            os.makedirs(folder, exist_ok=True)
+        comm.Barrier()
+        fl = (np.zeros(cu.nco, bool) if self.float_cols is None else self.cp.asnumpy(self.float_cols).astype(bool))
+        np.savez(os.path.join(folder, "A_%05d.npz" % comm.rank), indptr=A.indptr, indices=A.indices, data=A.data,
+                 shape=np.array(A.shape), lo=3 * cu.c0, starts=3 * cu.starts, ix=cu.ix[:cu.nco], iy=cu.iy[:cu.nco],
+                 floating=fl, size=comm.size)
 
     def coarse(self, r):
         """The collapsed problem solved for the residual ``r`` (owned velocity, flat), back
@@ -731,13 +988,25 @@ class ColumnStokes:
             out = cp.broadcast_to(z, (cu.nco, cu.L, 3)).ravel()
             self.times["coarse"] += time.time() - t0
             return out
-        self._cb.array[:] = cp.asnumpy(r.reshape(cu.nco, cu.L, 3).sum(axis=1)).ravel()
+        b3 = cp.asnumpy(r.reshape(cu.nco, cu.L, 3).sum(axis=1))
+        if getattr(self, "_dump_rhs", 0) > 0:
+            self._dump_rhs -= 1
+            np.save(os.path.join(self._dump_folder, "b%d_%05d.npy" % (3 - self._dump_rhs, self.comm.rank)), b3.ravel())
+        if self._frame is not None:
+            b3 = np.einsum("cij,ci->cj", self._frame, b3)
+        self._cb.array[:] = b3.ravel()
         self._cx.array[:] = 0.0
         self._coarse[2].Mult(self._cb.hypre, self._cx.hypre)
-        its = mfem.intp()
-        self._coarse[2].GetNumIterations(its)
-        self.coarse_its.append(int(its.value()))
-        z = cp.asarray(np.asarray(self._cx.array).reshape(cu.nco, 1, 3))
+        if self.coarse_krylov == "none":
+            self.coarse_its.append(self.coarse_maxit)
+        else:
+            its = mfem.intp()
+            self._coarse[2].GetNumIterations(its)
+            self.coarse_its.append(int(its.value()))
+        x3 = np.asarray(self._cx.array).reshape(cu.nco, 3)
+        if self._frame is not None:
+            x3 = np.einsum("cij,cj->ci", self._frame, x3)
+        z = cp.asarray(x3.reshape(cu.nco, 1, 3))
         out = cp.broadcast_to(z, (cu.nco, cu.L, 3)).ravel()
         self.times["coarse"] += time.time() - t0
         return out
@@ -750,22 +1019,47 @@ class ColumnStokes:
         self.times["columns"] += time.time() - t0
         return out
 
-    def _largest(self):
-        """The largest eigenvalue of (columns)^{-1} A, by a few steps of the power method (the
-        vector is kept from one linearization point to the next)."""
+    def _largest(self, steps=10):
+        """The largest eigenvalue of (columns)^{-1} A, by ``steps`` of the Lanczos method in the
+        inner product of ``A`` (in which that operator is symmetric), started from the vector of
+        its largest Ritz value at the linearization point before.
+
+        The power method took it for less than it is where its modes are a few columns wide
+        (steep beds): three steps a linearization point gave 1.7, 1.8, ... 3.2 over eleven
+        points of one solve, still rising, with a Ritz value of the two-level method below
+        zero.  A step is a product with ``A`` and a solve on the columns."""
         cp = self.cp
-        steps = 3
         if self._power is None:
             self._power = cp.random.default_rng(7 + self.comm.rank).standard_normal(self.nu)
-            steps = 10
-        v, lam = self._power, 0.0
+        v = self._power
+        Av = self.apply_A(v)
+        nrm = np.sqrt(self.dot(v, Av))
+        v, Av = v / nrm, Av / nrm
+        V, alphas, betas = [v.astype(cp.float32)], [], []
+        v_prev, beta = None, 0.0
         for _ in range(steps):
-            v = v / np.sqrt(self.dot(v, v))
-            w = self.columns_solve(self.apply_A(v))
-            lam = np.sqrt(self.dot(w, w))
-            v = w
-        self._power = v
-        return lam
+            w = self.columns_solve(Av)
+            alpha = self.dot(w, Av)
+            alphas.append(alpha)
+            w = w - alpha * v
+            if v_prev is not None:
+                w -= beta * v_prev
+            Aw = self.apply_A(w)
+            b2 = self.dot(w, Aw)
+            if b2 <= 1e-24 * max(alpha * alpha, 1e-300):
+                break
+            beta = np.sqrt(b2)
+            betas.append(beta)
+            v_prev, v, Av = v, w / beta, Aw / beta
+            V.append(v.astype(cp.float32))
+        k = len(alphas)
+        T = np.diag(alphas) + np.diag(betas[:k - 1], 1) + np.diag(betas[:k - 1], -1)
+        ev, Y = np.linalg.eigh(T)
+        top = cp.zeros(self.nu)
+        for i in range(k):
+            top += float(Y[i, -1]) * V[i]
+        self._power = top
+        return float(ev[-1])
 
     def smooth(self, r, z=None):
         """The smoother: ``self.sweeps`` steps of the Chebyshev iteration on the velocity block
@@ -778,7 +1072,7 @@ class ColumnStokes:
         spectrum (down to ``1 / smooth_range`` of its top) take it down instead."""
         res = r if z is None else r - self.apply_A(z)
         if self.sweeps <= 1:
-            d = self.damping * self.columns_solve(res)
+            d = getattr(self, "damping_now", self.damping) * self.columns_solve(res)
             return d if z is None else z + d
         lmax = 1.1 * self.lmax
         lmin = lmax / self.smooth_range
@@ -959,14 +1253,54 @@ class ColumnStokes:
         return allreduce(self.comm, float(self.dots(a[None, :], b)[0]))
 
     def precondition(self, r):
+        if self._modes is not None and self._AZ is not None:
+            # the coarse space of ``set_coarse_modes``, with the preconditioner as in A-DEF1:
+            # z = M (r - A Z c) + Z c, c = E^-1 Z^T r
+            cp = self.cp
+            h = np.empty(self._modes.shape[0])
+            self.comm.Allreduce(cp.asnumpy(self.dots(self._modes, r)), h)
+            c = cp.asarray(self._Einv @ h)
+            return self._precondition(r - c @ self._AZ) + c @ self._modes
+        return self._precondition(r)
+
+    def _precondition(self, r):
         zu = self.velocity(r[:self.nu])
         zp = -self.schur_solve(r[self.nu:] - self.fast_B(zu))
         return self.cp.concatenate([zu, zp])
+
+    def set_coarse_modes(self, Z):
+        """A coarse space for the preconditioner: the rows of ``Z`` (in the solver's layout, the pressure's part
+        zero), e.g. the rigid in-plane motions of floating tongues held at one end, which the lines and the
+        collapsed problem leave nearly unresolved (2026-11-24: at the converged 2 km state the slow mode of the
+        preconditioned operator lay on a tongue in Lutzow-Holm Bay and on the Drygalski Ice Tongue).  Combined with
+        the preconditioner M as in A-DEF1 (Tang, Nabben, Vuik and Erlangga, 2009: M^-1 P + Q, P = I - A Q), z = M (r - A Z c) + Z c with
+        c = E^-1 Z^T r and E = Z^T A Z; A Z is made at every ``factorize`` (one product a row) and kept, so an
+        application costs a few dot products more.  ``None`` removes it."""
+        self._modes = None if Z is None else Z
+        self._AZ = self._Einv = None
+
+    def _modes_setup(self):
+        """A Z and E^-1 at the current linearization point (``set_coarse_modes``)."""
+        cp = self.cp
+        Z = self._modes
+        k = Z.shape[0]
+        AZ = cp.stack([self.apply(z) for z in Z])
+        E = np.empty((k, k))
+        for i in range(k):
+            h = np.empty(k)
+            self.comm.Allreduce(cp.asnumpy(self.dots(Z, AZ[i])), h)
+            E[:, i] = h
+        self._AZ, self._Einv = AZ, np.linalg.inv(E)
+        if self.verbose:
+            ev = np.linalg.eigvals(0.5 * (E + E.T))
+            print("      coarse modes: %d, Z^T A Z eigenvalues %.3g .. %.3g" % (k, ev.real.min(), ev.real.max()), flush=True)
 
     # ---------------------------------------------------------------- solve
     def fgmres(self, b, x0=None):
         """Flexible GMRES with restarts, the orthogonalization twice (classical
         Gram-Schmidt, one reduction a pass); returns the solution and the iterations."""
+        if self.deflate > 0:
+            return self._fgcrodr(b, x0)
         cp, comm, m = self.cp, self.comm, self.restart
         n = b.size
         x = cp.zeros(n) if x0 is None else x0.copy()
@@ -978,6 +1312,8 @@ class ColumnStokes:
         total = 0
         rel = 1.0
         late = False
+        kept = []                             # the corrections of the cycles before, the newest last
+        self._Zb = Zb
         while total < self.maxit:
             r = b - self.apply(x) if (x0 is not None or total) else b.copy()
             beta = np.sqrt(self.dot(r, r))
@@ -990,7 +1326,8 @@ class ColumnStokes:
             gvec[0] = beta
             k = 0
             for k in range(m):
-                z = self.precondition(Vb[k])
+                j = k - (m - len(kept))
+                z = kept[j] if j >= 0 else self.precondition(Vb[k])
                 Zb[k] = z
                 w = self.apply(z)
                 t0 = time.time()
@@ -1012,13 +1349,272 @@ class ColumnStokes:
                     print("      fgmres %3d: %.2e" % (total, rel), flush=True)
                 # out of time (rank 0's clock): what there is goes back, an inexact Newton step
                 late = self.deadline is not None and comm.bcast(time.time() > self.deadline if comm.rank == 0 else None)
-                if rel <= self.rtol or total >= self.maxit or late:
+                stop = rel <= self.rtol or total >= self.maxit or late
+                if getattr(self, "_diag", False) and (total % 10 == 0 or stop or k == m - 1):
+                    self._diag_print(total, Vb, H, gvec, y, k, b, stop or k == m - 1)
+                if stop:
                     break
-            x += cp.asarray(y) @ Zb[:k + 1]
+            dx = cp.asarray(y) @ Zb[:k + 1]
+            x += dx
             if rel <= self.rtol or late:
                 break
+            if self.augment:
+                dn = np.sqrt(self.dot(dx, dx))
+                if dn > 0.0:
+                    kept = (kept + [dx / dn])[-self.augment:]
         self.timed_out = bool(late)
         return x, total, rel
+
+    def _fgcrodr(self, b, x0=None):
+        """Flexible GCRO with deflated restarting (GCRO-DR of Parks, de Sturler, Mackey, Johnson and Maiti, 2006, in the
+        flexible form of Carvalho, Gratton, Lago and Vasseur, 2011).  Between cycles it keeps ``k = deflate`` vectors U
+        and C = A U, C orthonormal, spanning the harmonic Ritz vectors of the preconditioned operator's smallest
+        harmonic Ritz values on the space searched so far; at a restart it takes the residual's part along C out
+        exactly, and the next cycle's Krylov space is built orthogonal to C.  A mode that the preconditioned operator
+        nearly annihilates (a piece of floating ice that almost nothing holds: a Ritz value at 0.000 cycle after
+        cycle, restarted FGMRES stalled at 0.99 of the first residual) is solved for once and stays solved.  The
+        harmonic Ritz problem is the preconditioned operator's (A M [Ut, V] = [C, V] G, Ut the Arnoldi side of U:
+        with the solution side, A [U, Z], it would pick the smallest eigenvalues of A itself, a different and here
+        useless set).  The space is renewed at the end of every solve too, and kept for the next, its images taken
+        again with that solve's operator (a Newton iteration's matrices change little)."""
+        cp, comm, m, kd = self.cp, self.comm, self.restart, self.deflate
+        n = b.size
+        x = cp.zeros(n) if x0 is None else x0.copy()
+        bnorm = np.sqrt(self.dot(b, b))
+        if bnorm == 0.0:
+            return x, 0, 0.0
+        Vb = cp.empty((m + 1, n))
+        Zb = cp.empty((m, n))
+        self._Zb = Zb
+        U = C = Ut = None
+        if self.deflate_recycle and self._defl_U is not None and self._defl_U.shape[1] == n:
+            # the vectors of the solve before, with this operator: C = A U made orthonormal
+            U, Ut = self._defl_U, self._defl_Ut
+            C = cp.stack([self.apply(u) for u in U])
+            U, C, Ut = self._orthonormal_images(U, C, Ut)
+        total, rel, late = 0, 1.0, False
+        while total < self.maxit:
+            r = b - self.apply(x) if (x0 is not None or total or U is not None) else b.copy()
+            kc = 0 if C is None else C.shape[0]
+            if kc:
+                cr = np.empty(kc)
+                comm.Allreduce(cp.asnumpy(self.dots(C, r)), cr)
+                x += cp.asarray(cr) @ U
+                r -= cp.asarray(cr) @ C
+            beta = np.sqrt(self.dot(r, r))
+            rel = beta / bnorm
+            if rel <= self.rtol:
+                break
+            Vb[0] = r / beta
+            H = np.zeros((m + 1, m))
+            Bm = np.zeros((kc, m))
+            gvec = np.zeros(m + 1)
+            gvec[0] = beta
+            k, y = 0, np.zeros(1)
+            for k in range(m):
+                z = self.precondition(Vb[k])
+                Zb[k] = z
+                w = self.apply(z)
+                t0 = time.time()
+                for _ in range(2):
+                    # one reduction a pass for C and V together
+                    loc = cp.concatenate([self.dots(C, w), self.dots(Vb[:k + 1], w)]) if kc else self.dots(Vb[:k + 1], w)
+                    h = np.empty(kc + k + 1)
+                    comm.Allreduce(cp.asnumpy(loc), h)
+                    if kc:
+                        w -= cp.asarray(h[:kc]) @ C
+                        Bm[:, k] += h[:kc]
+                    w -= cp.asarray(h[kc:]) @ Vb[:k + 1]
+                    H[:k + 1, k] += h[kc:]
+                H[k + 1, k] = np.sqrt(self.dot(w, w))
+                Vb[k + 1] = w / H[k + 1, k]
+                self.settle()
+                self.times["orthogonalization"] += time.time() - t0
+                total += 1
+                y, *_ = np.linalg.lstsq(H[:k + 2, :k + 1], gvec[:k + 2], rcond=None)
+                rel = float(np.linalg.norm(H[:k + 2, :k + 1] @ y - gvec[:k + 2])) / bnorm
+                if self.verbose and (total % 10 == 0):
+                    print("      fgmres %3d: %.2e" % (total, rel), flush=True)
+                late = self.deadline is not None and comm.bcast(time.time() > self.deadline if comm.rank == 0 else None)
+                stop = rel <= self.rtol or total >= self.maxit or late
+                if getattr(self, "_diag", False) and (total % 10 == 0 or stop or k == m - 1):
+                    self._diag_print(total, Vb, H, gvec, y, k, b, stop or k == m - 1)
+                if stop:
+                    break
+            mk = k + 1
+            # x + Z y - U B y: A (Z y - U B y) = (V H + C B) y - C B y = V H y
+            dx = cp.asarray(y) @ Zb[:mk]
+            if kc:
+                dx -= cp.asarray(Bm[:, :mk] @ y) @ U
+            x += dx
+            if rel <= self.rtol or late:
+                # the space for the next solve, from this cycle too (a cycle not twice its size gives little)
+                if self.deflate_recycle and not late and mk >= 2 * kd:
+                    U, C, Ut = self._deflation_space(U, C, Ut, Zb[:mk], Vb[:mk + 1], H[:mk + 1, :mk], Bm[:, :mk], kd)
+                break
+            U, C, Ut = self._deflation_space(U, C, Ut, Zb[:mk], Vb[:mk + 1], H[:mk + 1, :mk], Bm[:, :mk], kd)
+        if self.deflate_recycle:
+            self._defl_U, self._defl_Ut = U, Ut
+        self.timed_out = bool(late)
+        return x, total, rel
+
+    def _orthonormal_images(self, U, C, Ut):
+        """U, C = A U and Ut with C's rows made orthonormal (C C^T = Q w Q^T, all three times w^-1/2 Q^T); rows that
+        are dependent are dropped."""
+        cp, comm = self.cp, self.comm
+        k = C.shape[0]
+        G = np.empty((k, k))
+        comm.Allreduce(cp.asnumpy(cp.stack([self.dots(C, c) for c in C])), G)
+        w, Q = np.linalg.eigh(0.5 * (G + G.T))
+        keep = w > 1e-12 * max(w.max(), 1e-300)
+        T = cp.asarray((Q[:, keep] / np.sqrt(w[keep])).T)  # rows T C orthonormal
+        return T @ U, T @ C, T @ Ut
+
+    def _deflation_space(self, U, C, Ut, Z, V, Hb, Bm, kd):
+        """The next U, C, Ut.  With the cycle's A [U; Z]^T = [C; V]^T G, G = [[I, B], [0, H]], and the preconditioned
+        operator's form of it, A M [Ut; V_m]^T = [C; V]^T G (exact for a fixed preconditioner, U = M Ut), the
+        harmonic Ritz vectors p of G^T G p = theta G^T ([C; V] [Ut; V_m]^T) p of the ``kd`` smallest |theta| (real
+        and imaginary parts of a complex pair both), then G P = Q R: C = Q^T [C; V] (orthonormal),
+        U = (P R^-1)^T [U; Z], Ut = (P R^-1)^T [Ut; V_m].  The matrix on the right is [[C Ut^T, 0], [V Ut^T, I; 0]]
+        (V is orthonormal and orthogonal to C): only its first kc columns need dots."""
+        import scipy.linalg
+
+        cp, comm = self.cp, self.comm
+        kc = 0 if C is None else C.shape[0]
+        mk = Z.shape[0]
+        nw = kc + mk
+        G = np.zeros((nw + 1, nw))
+        if kc:
+            G[:kc, :kc] = np.eye(kc)
+            G[:kc, kc:] = Bm
+        G[kc:, kc:] = Hb
+        Mt = np.zeros((nw + 1, nw))
+        Mt[kc + np.arange(mk), kc + np.arange(mk)] = 1.0
+        if kc:
+            # [C; V] Ut^T: the dots of every row of C and V with every row of Ut, one reduction
+            Mloc = cp.asnumpy(cp.stack([cp.concatenate([self.dots(C, u), self.dots(V, u)]) for u in Ut], axis=1))
+            Mu = np.empty_like(Mloc)
+            comm.Allreduce(Mloc, Mu)
+            Mt[:, :kc] = Mu
+        theta, P = scipy.linalg.eig(G.T @ G, G.T @ Mt)
+        ok = np.isfinite(theta)
+        order = np.argsort(np.abs(theta[ok]))
+        P = P[:, ok][:, order]
+        th = theta[ok][order]
+        cols = []
+        i = 0
+        while len(cols) < kd and i < P.shape[1]:
+            cols.append(np.real(P[:, i]))
+            if abs(np.imag(th[i])) > 1e-12 * max(abs(th[i]), 1e-300):
+                cols.append(np.imag(P[:, i]))                    # its conjugate is the next: skip it
+                i += 1
+            i += 1
+        Pr, _ = np.linalg.qr(np.stack(cols, axis=1))
+        Q, R = np.linalg.qr(G @ Pr)
+        d = np.abs(np.diag(R))
+        keep = d > 1e-12 * max(d.max(), 1e-300)
+        Q, R, Pr = Q[:, keep], R[np.ix_(keep, keep)], Pr[:, keep]
+        Pinv = Pr @ np.linalg.inv(R)
+        Cn = cp.asarray(Q[kc:].T) @ V
+        Un = cp.asarray(Pinv[kc:].T) @ Z
+        Utn = cp.asarray(Pinv[kc:].T) @ V[:mk]
+        if kc:
+            Cn += cp.asarray(Q[:kc].T) @ C
+            Un += cp.asarray(Pinv[:kc].T) @ U
+            Utn += cp.asarray(Pinv[:kc].T) @ Ut
+        if self.verbose:
+            print("      deflation: %d vectors, harmonic Ritz values %s" % (Cn.shape[0], " ".join("%.3g" % abs(t) for t in th[:kd])), flush=True)
+        return Un, Cn, Utn
+
+    def _diag_weights(self):
+        """For ``HM_KRYLOV_DIAG``: weights in which a residual is close to the energy of its error,
+        ``1 / sqrt(a_ii)`` on the velocity (the diagonal of its block) and ``1 / sqrt(s_ii)`` on the
+        pressure with ``s_ii = sum_j B_ij^2 / a_jj`` taken element by element.  The plain norm
+        counts a row of the bed's penalty (1e6) a thousand times what its error is worth."""
+        import cupyx
+
+        cp, cq = self.cp, self.cq
+        du = cp.maximum(self._diag_u, 1e-300)
+        xe = (1.0 / self._local_u(du))[self.eu_c].astype(cp.float32)
+        ye = cp.matmul(self.Be ** 2, xe.reshape(xe.shape[0], -1, 1)).reshape(xe.shape[0], -1).astype(cp.float64)
+        a = cp.zeros(cq.ncl * cq.L)
+        cupyx.scatter_add(a, self.ep_c, ye)
+        sp = cq.reduce(a.reshape(cq.ncl, cq.L))[:cq.nco].ravel()
+        self._W = cp.concatenate([1.0 / cp.sqrt(du), 1.0 / cp.sqrt(cp.maximum(sp, 1e-300))])
+
+    def _diag_print(self, total, Vb, H, gvec, y, k, b, end):
+        """For ``HM_KRYLOV_DIAG``: the residual of the iterate in the plain norm by its parts and in
+        the weighted norm; at the end of a cycle the Ritz values of the preconditioned operator."""
+        cp = self.cp
+        c = gvec[:k + 2] - H[:k + 2, :k + 1] @ y
+        res = cp.asarray(c) @ Vb[:k + 2]
+        W, nu = self._W, self.nu
+        bn = np.sqrt(self.dot(b, b))
+        wr, wb = W * res, W * b
+        wbn = np.sqrt(self.dot(wb, wb))
+        vals = (total, np.sqrt(self.dot(res, res)) / bn, np.sqrt(self.dot(res[:nu], res[:nu])) / bn,       # every rank: reductions
+                np.sqrt(self.dot(res[nu:], res[nu:])) / bn, np.sqrt(self.dot(wr, wr)) / wbn,
+                np.sqrt(self.dot(wr[:nu], wr[:nu])) / wbn, np.sqrt(self.dot(wr[nu:], wr[nu:])) / wbn)
+        if self.comm.rank == 0:
+            print("      diag %3d: plain %.2e (velocity %.2e, pressure %.2e); weighted %.2e (velocity %.2e, pressure %.2e)"
+                  % vals, flush=True)
+        folder = os.environ.get("HM_DUMP_RITZ")
+        if end and folder and k + 1 >= 20 and getattr(self, "_ritz_dumps", 0) < 5:
+            # the directions of the smallest Ritz values: v with A M v = lambda v nearly (what the
+            # preconditioner corrects lambda of), and M v, column by column
+            ev, Y = np.linalg.eig(H[:k + 1, :k + 1])
+            o = np.argsort(np.abs(ev))
+            c_ = getattr(self, "_ritz_dumps", 0)
+            self._ritz_dumps = c_ + 1
+            for i in range(min(3, k + 1)):
+                yv = np.real(Y[:, o[i]])
+                self._dump_vector(folder, "ritz%d_v%d" % (c_, i), cp.asarray(yv) @ Vb[:k + 1], float(np.real(ev[o[i]])))
+                self._dump_vector(folder, "ritz%d_z%d" % (c_, i), cp.asarray(yv) @ self._Zb[:k + 1], float(np.real(ev[o[i]])))
+        if end and self.comm.rank == 0:
+            ev = np.linalg.eigvals(H[:k + 1, :k + 1])
+            o = np.argsort(np.abs(ev))
+            print("      ritz (%d): %d with a negative real part, %d below 0.1, %d below 0.3 in size; smallest %s; largest %s"
+                  % (k + 1, int(np.sum(ev.real < 0)), int(np.sum(np.abs(ev) < 0.1)), int(np.sum(np.abs(ev) < 0.3)),
+                     " ".join("%.3f%+.3fi" % (e.real, e.imag) for e in ev[o[:8]]),
+                     " ".join("%.2f%+.2fi" % (e.real, e.imag) for e in ev[o[-4:]])), flush=True)
+
+    def _dump_vector(self, folder, name, vec, value=0.0):
+        """A vector of the system column by column, one file a rank: the norm of each velocity
+        component and of the pressure on every owned column, the velocity's by level, the
+        columns' places on the lattice and whether they float (``value``: a number kept with it)."""
+        cp, cu, cq = self.cp, self.cu, self.cq
+        if self.comm.rank == 0:
+            os.makedirs(folder, exist_ok=True)
+        self.comm.Barrier()
+        vu, vp = vec[:self.nu].reshape(cu.nco, cu.L, 3), vec[self.nu:].reshape(cq.nco, cq.L)
+        fl = (np.zeros(cu.nco, bool) if self.float_cols is None else cp.asnumpy(self.float_cols).astype(bool))
+        ru, rp = cp.asnumpy(cp.sqrt((vu ** 2).sum(axis=1))), cp.asnumpy(cp.sqrt((vp ** 2).sum(axis=1)))
+        ru, rp = ru.astype(np.float32), rp.astype(np.float32)
+        np.savez(os.path.join(folder, "%s_%05d.npz" % (name, self.comm.rank)), ru=ru, bu=ru, rp=rp, bp=rp,
+                 ru_level=cp.asnumpy(cp.sqrt((vu ** 2).sum(axis=(0, 2)))), rp_level=cp.asnumpy(cp.sqrt((vp ** 2).sum(axis=0))),
+                 ix=cu.ix[:cu.nco], iy=cu.iy[:cu.nco], pix=cq.ix[:cq.nco], piy=cq.iy[:cq.nco], floating=fl, value=value)
+
+    def _dump_residual(self, rhs, sol):
+        """With ``HM_DUMP_RESIDUAL=<folder>``, after a solve that stopped short of its tolerance:
+        where the residual is left, column by column (the norm of the velocity's and of the
+        pressure's on each owned column, those of the right-hand side, the columns' places on the
+        lattice and whether they float), one file a rank and solve."""
+        cp, cu, cq = self.cp, self.cu, self.cq
+        folder = os.environ["HM_DUMP_RESIDUAL"]
+        k = getattr(self, "_dumped_res", 0)
+        self._dumped_res = k + 1
+        if self.comm.rank == 0:
+            os.makedirs(folder, exist_ok=True)
+        self.comm.Barrier()
+        res = rhs - self.apply(sol)
+        ru, bu = res[:self.nu].reshape(cu.nco, cu.L, 3), rhs[:self.nu].reshape(cu.nco, cu.L, 3)
+        rp, bp = res[self.nu:].reshape(cq.nco, cq.L), rhs[self.nu:].reshape(cq.nco, cq.L)
+        fl = (np.zeros(cu.nco, bool) if self.float_cols is None else cp.asnumpy(self.float_cols).astype(bool))
+        np.savez(os.path.join(folder, "res%d_%05d.npz" % (k, self.comm.rank)),
+                 ru=cp.asnumpy(cp.sqrt((ru ** 2).sum(axis=1))), bu=cp.asnumpy(cp.sqrt((bu ** 2).sum(axis=1))),
+                 ru_level=cp.asnumpy(cp.sqrt((ru ** 2).sum(axis=(0, 2)))),
+                 rp=cp.asnumpy(cp.sqrt((rp ** 2).sum(axis=1))), bp=cp.asnumpy(cp.sqrt((bp ** 2).sum(axis=1))),
+                 ix=cu.ix[:cu.nco], iy=cu.iy[:cu.nco], pix=cq.ix[:cq.nco], piy=cq.iy[:cq.nco], floating=fl)
 
     def solve_incremental(self, x, b):
         self.rtol = self.rtol_tight
@@ -1032,16 +1628,52 @@ class ColumnStokes:
         cp, nv = self.cp, self.pb.nv
         ba = cp.asarray(np.asarray(b.array))
         rhs = cp.concatenate([self.to_layout_u(ba[:nv]), self.to_layout_p(ba[nv:])])
-        sol, its, rel = self.fgmres(rhs)
+        self._bnorms.append(float(np.sqrt(self.dot(rhs, rhs))))
+        rebuild_s, fresh_part = 0.0, None
+        if self._reused_now and self._ref is not None:
+            saved = self.maxit
+            self.maxit = min(saved, max(2 * self._ref[0] + 10, 20))
+            try:
+                sol, its, rel = self.fgmres(rhs)
+            finally:
+                self.maxit = saved
+            if rel > self.rtol and not self.timed_out:
+                # the kept preconditioner is not good enough here: made anew at this point, the solve goes on
+                if self.verbose:
+                    print("      fgmres: %d iterations with the kept preconditioner reached %.1e only; made anew"
+                          % (its, rel), flush=True)
+                tb = time.time()
+                self._force_build = True
+                try:
+                    self.factorize(self._stash)
+                finally:
+                    self._force_build = False
+                rebuild_s = time.time() - tb
+                self.reuse_fallbacks += 1
+                sol, its2, rel = self.fgmres(rhs, x0=sol)
+                fresh_part = its2
+                its += its2
+        else:
+            sol, its, rel = self.fgmres(rhs)
+        if rel > self.rtol and os.environ.get("HM_DUMP_RESIDUAL"):
+            self._dump_residual(rhs, sol)
         x.array[:nv] = cp.asnumpy(self.from_layout_u(sol[:self.nu]))
         x.array[nv:] = cp.asnumpy(self.from_layout_p(sol[self.nu:]))
         self.iterations.append(int(its))
+        # the fall of the residual per iteration (log; 0 for a solve with nothing to do): ``_may_reuse``'s measure,
+        # of the preconditioner that finished the solve
+        n_last = fresh_part if fresh_part is not None else its
+        self.rates.append(float(np.log(max(float(rel), 1e-300)) / n_last) if n_last > 0 else 0.0)
+        if self._since_build is not None:
+            if self._since_build == 0 and self._ref is None:
+                self._ref = (int(n_last), self.rates[-1])
+            self._since_build += 1
         if len(self.iterations) == 1:
             _return_kernels(self.comm, self._kernel_folders)
         if rel > self.rtol and self.comm.rank == 0:
             print("    FGMRES stopped at %d iterations, residual %.2e of the first%s"
                   % (its, rel, " (out of time)" if self.timed_out else ""), flush=True)
-        self.times["solve"] += time.time() - t0
+        self.times["solve"] += time.time() - t0 - rebuild_s
         if self.verbose:
             d = {k: self.times[k] - before[k] for k in ("passes", "coarse", "columns", "schur")}
             print("      fgmres: %d iterations to %.1e in %.1f s (passes %.1f s, collapsed solves %.1f s with %.1f iterations "
@@ -1058,5 +1690,7 @@ class ColumnStokes:
                 "iterations": [int(i) for i in self.iterations],
                 "coarse_iterations_mean": float(np.mean(self.coarse_its)) if self.coarse_its else 0.0,
                 "probes": int(self.probes), "sweeps": self.sweeps, "largest_eigenvalue": self.lmax,
+                "setup_every": self.setup_every, "setups": int(self.factorizations), "setups_reused": int(self.reused),
+                "setups_reuse_failed": int(self.reuse_fallbacks),
                 "columns": int(self.cu.starts[-1]), "levels": int(self.cu.L),
                 "collapsed_unknowns": 3 * int(self.cu.starts[-1]), "times": dict(self.times)}

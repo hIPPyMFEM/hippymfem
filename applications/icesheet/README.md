@@ -68,7 +68,12 @@ results).*
   unit vectors, and the posterior with it (solves, samples) through one sparse system;
   also the Newton step of a MAP solve that has no factorization to lean on.
 * `antarctica.py`: ALBMAP and the surface velocity (ITS_LIVE, and MEaSUREs around the
-  pole) onto a model grid, the margins, the column temperature, the meshes.
+  pole) onto a model grid, the margins, the column temperature, the meshes; and
+  `Bedmap3Grid`, the grounded ice and the floating shelves of Bedmap3 on a grid of any
+  multiple of its 500 m cell (see "Ice shelves, Bedmap3 and an adapted mesh" below).
+* `adaptive.py`: an adapted mesh of columns, a balanced quadtree over a fine Bedmap3 grid
+  (fine at the margins, at the grounding line and in fast ice, coarse in the slow
+  interior), written as a nonconforming MFEM mesh.
 * `run.py`: the inverse problem in stages (data, verify, map, eig, post, qoi), each
   resuming what an earlier run saved.  `scale.py`: the forward problem, a gradient and a
   Hessian action at any size.  `figures.py`: the figures of a run.
@@ -114,6 +119,33 @@ python run.py --res 32 --nz 3 --data observed --out out/obs160
 python run.py --res 16 --nz 2 --data observed --out out/obs80
 python run.py --res 8 --nz 3 --data observed --init from:out/obs80 --g-ref 650 --max-cols 9000 --out out/obs40
 python figures.py out/obs160 out/obs80 out/obs40 --spectra spectra.png
+
+# with the floating shelves, on Bedmap3 (1.4 GB more data; grids of 40 to 1 km cells)
+python antarctica.py fetch --bedmap3
+python antarctica.py cache --bedmap3
+# the observed problem with shelves at 40 km (the paper's prior), then on the adapted mesh (10 km cells at the
+# margins, the grounding line and in fast ice, up to 80 km inland) with the shelves' stiffness inverted with the
+# friction, a Matern prior and a floor under the noise (see "A realistic inversion" below)
+python run.py --grid bedmap3 --cell 40 --nz 3 --data observed --hessian local --reach 120 --qoi-samples 16 --out out/real40
+python run.py --grid bedmap3 --cell 10 --adapt 3 --nz 1 --data observed --shelf-rheology invert --init fit:6 \
+    --prior matern --prior-std 2 --prior-corr 150 --noise-floor 5 --max-newton 30 --hessian lowrank --max-cols 12000 \
+    --block 500 --qoi-samples 16 --nsamples 8 --out out/real_a10f
+# the same with the shelves' stiffness under a prior of its own (std 0.7), from that MAP point; the samples of the
+# predictions shared by four GPUs, after the other stages (--stages data,map,eig,post, then --stages qoi --qoi-share k/4)
+python run.py --grid bedmap3 --cell 10 --adapt 3 --nz 1 --data observed --shelf-rheology invert --init from:out/real_a10f \
+    --prior matern --prior-std 2 --prior-std-shelf 0.7 --prior-corr 150 --noise-floor 5 --max-newton 30 \
+    --hessian lowrank --max-cols 12000 --block 500 --qoi-samples 16 --nsamples 8 --out out/real_a10g
+# the point spread functions where they are local: the friction alone on a uniform 20 km mesh
+python run.py --grid bedmap3 --cell 20 --nz 1 --data observed --init fit:6 --prior matern --prior-std 2 \
+    --prior-corr 150 --noise-floor 5 --max-newton 30 --hessian local --reach 120 --qoi-samples 16 --nsamples 8 --out out/real20
+# the forward problem with shelves past 2^31 unknowns (PyMFEM over a hypre of 64-bit global indices): a 2 km footprint
+# refined to 1 km cells and 8 layers, on the 1 km grid's geometry, at the friction and the shelves' stiffness of that
+# inversion, 64 GPUs; then a gradient and a Hessian action there
+SH="--grid bedmap3 --cell 2 --solver columns --forcing --coarse-krylov gmres --coarse-maxit 40 --restart 30 --friction-from out/real_a10f"
+mpirun -n 64 ../../tools/mpirun_pinned.sh python scale.py $SH --nz 2 --no-derivatives --save-state out/sA
+mpirun -n 64 ../../tools/mpirun_pinned.sh python scale.py $SH --nz 4 --refine 1 --fine-cell 1 --no-derivatives \
+    --start-from out/sA --save-state out/sB
+mpirun -n 64 ../../tools/mpirun_pinned.sh python scale.py $SH --nz 4 --refine 1 --fine-cell 1 --start-from out/sB
 
 # the forward problem, a gradient and a Hessian action at 10 km on 16 GPUs
 mpirun -n 16 ../../tools/mpirun_pinned.sh python scale.py --res 2 --nz 4
@@ -496,3 +528,313 @@ grounded ice with the sea's pressure on them and no ice shelf, and coarse cells 
 resolve the outflow at them.  The inversions with observed velocities are steadier across
 meshes (2421, 2513 and 2707 Gt/a at 160, 80 and 40 km): there the data hold the velocity at
 the margins.
+
+## Ice shelves, Bedmap3 and an adapted mesh
+
+The problem above follows the paper: grounded ice on ALBMAP, its margins cliffs with the
+sea's pressure on them.  Three of its limits are lifted here, each as an option, so that
+the runs above stay as they were.
+
+**The margin rule.**  A cell that is not ice had no ice-weighted bed, and the rule that
+tells a margin facing the ocean from one on land took that empty mean as 0 m: every
+nunatak beside a bed below sea level had sea water against its rock.  On the 5 km grid
+150 of 11 974 such sides faced no sea at all (91 of them holes in the sheet, the Prince
+Charles Mountains among them); the ice beside them ran at up to 117 km/a, 202 km/a on the
+mesh refined once, and 18 % of the flux "into the ocean" at the synthetic friction went
+through them.  The rule now takes the bed of the cell across from ALBMAP and asks for
+water in it, and a grid cached before the fix says so when it is read.
+
+**Bedmap3 and the shelves** (`--grid bedmap3 --cell KM`, `antarctica.Bedmap3Grid`).  The
+geometry is Bedmap3's (Pritchard et al., Sci. Data 12, 2025: 500 m grids of the surface,
+the thickness, the bed and the kind of ice, CC BY 4.0, `antarctica.py fetch --bedmap3`),
+on a grid of any multiple of its cell.  The model holds the grounded ice and the floating
+shelves, 13.56 million km^2, 1.55 million of them shelves:
+
+* a shelf's base has no friction; the sea's pressure acts on it, and a buoyancy spring
+  `rho_w g dt (u . n)(v . n)` (dt = 1 a, the water's pressure at the base displaced by
+  `dt u . n`, as in Durand et al. 2009) holds the vertical motion that nothing else holds
+  in a diagnostic solve;
+* a shelf floats in the model's densities: its base is at `-rho_i / rho_w H`, and so are
+  the nodes of the grounding line (a mean over a grounded and a floating cell put the first
+  row of a shelf hundreds of metres too thick for its draft, a megapascal of weight that
+  nothing held, and a hinge of the ice at 1700 km/a at 40 km);
+* a shelf's temperature goes linearly from the surface's to sea water at its freezing
+  point at the base;
+* the margins are told apart by what lies across them, water or land, so that a nunatak
+  is land; a calving front (a shelf's margin facing the ocean) has an attribute of its own;
+* the friction is a field on the grounded footprint, and the misfit holds the velocity of
+  the grounded ice (`--shelf-data all` adds the shelves').  With `--shelf-rheology
+  invert` the parameter holds the log of the shelves' stiffness too, `B exp(theta)` on
+  them: the rate factor follows the parameter, the gradient and the Gauss-Newton blocks
+  take its derivative (the library's kernels give it as they give the friction's), and the
+  misfit holds the shelves' velocity;
+* the predictions are, in each region, the discharge of the grounded ice (across the
+  grounding line and through the grounded margins that meet the sea: the quantity of
+  Rignot et al. 2019 and Davison et al. 2023, about 2000 Gt/a), the part of it that
+  crosses the grounding line into the shelves, and the calving flux through the shelves'
+  fronts (1089 +- 139 Gt/a in Rignot et al. 2013).
+
+The flux across the grounding line is a volume integral, `-int u . grad(chi) dx`, with
+`chi` 1 at the nodes of the grounded ice and 0 at the other nodes of the shelves: it is
+linear in the state, as a prediction must be for its adjoint.
+
+**An adapted mesh** (`--adapt L`, `adaptive.py`).  The cells of a fine Bedmap3 grid are
+grouped into square leaves of 1 to `2^L` of them: a leaf holds ice of one kind only, every
+cell whose kind differs from a neighbour's (the margins and the grounding line) is a leaf
+of its own, ice faster than 100, 30 and 10 m/a (`--adapt-speeds`) is in leaves of 1, 2 and
+4 cells at the most, and neighbouring leaves differ by one level (2:1).  Margins and
+grounding lines are resolved at the fine grid's cell, and a larger leaf has neighbours of
+its own kind all round.  The mesh is nonconforming: it is written in MFEM's format v1.1,
+whose `vertex_parents` declare the hanging vertices (each where its parents' edge puts it,
+so the mesh is watertight), and the library's prolongation constrains the fields there.
+At a 10 km cell with three levels the sheet is 40 231 leaves (30 261 of 10 km, 7142 of
+20, 2169 of 40 and 659 of 80) where the uniform grid has 135 709 cells.  The matrix-free
+solver needs whole conforming columns and does not take it; the direct solver does.
+
+**A refined mesh on finer geometry** (`scale.py --fine-cell KM`).  Uniform refinement
+places the new vertices by the columns' own geometry, bilinear across a cell; with a finer
+grid of the refined cells' size every vertex keeps its height in its column on that grid's
+base and surface (99.5 % of them at 5 km; a vertex where the finer grid has no ice, or ice
+of the other kind, keeps its place), and the temperature follows.  A vertex of a floating
+cell moves only onto a node of the finer grid that touches a floating cell too: the first
+rule, a floating fraction within 0.5, moved 412 corners of shelf cells onto grounded nodes
+at 10 km (8341 at 1 km), Ross Island's cap among them, so that a cell with no friction at
+its base had a corner 1.3 km above the sea; the ice there ran at 145 km/a, and the discharge
+of the grounded ice at 10 km with eight layers came out 6058 Gt/a where it is 2917 Gt/a
+without the finer geometry.
+
+**Past 2^31 unknowns.**  A space of more unknowns than a 32-bit `HYPRE_BigInt` numbers
+stops MFEM (the 2.5 km mesh with 44 layers, 2 155 283 262 unknowns, did).  PyMFEM's own
+build makes hypre with 64-bit global indices when its CMake gets
+`HYPRE_ENABLE_MIXEDINT=ON` and SWIG gets `-DHYPRE_MIXEDINT` (and, with GCC 14,
+`-Wno-error=incompatible-pointer-types` for hypre's Euclid, which mixed integers do not
+support and nothing here calls); every suite of the library passes on that build.  The
+grid of 1 km cells is 5.2 GB, and the first rank sends it to the others one array at a
+time (a pickled dictionary of them all is one message, which MPI refuses past 2^31 bytes).
+
+**With the shelves at 2 km on 64 GPUs the matrix-free solver stalled, and why.**  The
+chain above (its first step: 2 km cells, two layers, from rest, 214 million unknowns, at
+`real_a10f`'s friction and stiffness) took 41 FGMRES iterations for its first linear solve
+and then stopped at the 300 of its cap three times, at 2.7e-2, 0.21 and 0.85 of the first
+residual, every solve of the collapsed problem at its own cap of 40 iterations: 4 Newton
+steps in a job of two hours, 6519 s of it solving, nearly all in the collapsed solves.
+Four things were wrong, found on one node with the 64 ranks of that run (8 a card, the
+same partition), on the collapsed matrix itself (`HM_DUMP_COLLAPSED`, `coarse_bench.py`)
+and on the Ritz values and vectors of the stalled solves (`HM_KRYLOV_DIAG`,
+`HM_DUMP_RITZ`):
+
+* *The collapsed problem.*  `HypreILU` is hypre's block-Jacobi ILU, one factorization a
+  rank: on the 41 million unknowns of the 2 km collapsed matrix GMRES with it takes more
+  than 100 and 91 iterations to 1e-2 for the solver's first two right-hand sides.  BoomerAMG
+  on u, v and w does no better (82 and 75; a V-cycle takes the residual down by 0.92): on
+  a grounded column the penalty on the normal velocity is most of the column's own block
+  and ties w to u and v, 98 % of the off-diagonal of the rows of u and v, which multigrid
+  on the unknowns one by one does not see.  `--coarse-frame bed` takes those columns'
+  unknowns in the frame of their bed and leaves the normal one to the solves on the
+  columns (`ColumnStokes._bed_frame`; 12.0 of the 13.6 million columns): 19 and 11
+  iterations with `--coarse amg`.  Two V-cycles of it alone (`--coarse-krylov none
+  --coarse-maxit 2`), a preconditioner that is the same linear operator at every
+  application, leave FGMRES's count as four iterations of GMRES do and take two thirds of
+  the time (2.6 against 3.9 s an iteration on one node).  The hypre matrices of the frame
+  (`RAP`, `ParAdd`) are the library's to free (`take_ownership`): PyMFEM leaves them to
+  nobody, and their 0.7 GB a rank and linearization point filled a node's memory after
+  eleven Newton steps.
+* *Pockets of ice that rock holds.*  A cell with rock across three of its sides, or two
+  cells that touch at a corner only, has nearly all of its velocity fixed by the
+  penalties, and next to nothing holds the pressure in it: 87 % of the pressure's residual
+  of a stalled solve was on six such nodes in the Antarctic Peninsula, ice 62 to 73 m
+  thick.  A strip one cell wide between rock on opposite sides is the same: the last
+  negative eigenvalue (-0.06) had its vector on a few columns of one in the Dry Valleys,
+  ice 100 to 170 m thick on a bed that falls 700 m from one node to the next.  Version 4 of
+  the Bedmap3 grids leaves both out (`antarctica._clear_pockets`: 49 cells at 10 km, 408 at
+  5 km, 3104 at 2 km, 9957 at 1 km).
+* *The penalty across columns.*  Integrated with the faces' Gauss rule the penalty ties
+  the normal velocities of neighbouring columns with its 1e6.  The solves on the columns
+  hold a column's own part of it only: their largest eigenvalue on the velocity block is
+  3.8 to 4.9 where one sweep of damping 0.6 grows whatever is past 3.33, and the Schur
+  complement of the columns is not that of the system on the pressure at the bed.  The
+  preconditioned system had eigenvalues of 0.005 to 0.08 and, in the third linear solve,
+  of -0.16 to -0.004; their vectors are the normal velocity at the bed on
+  the steepest hundredth of it (slopes near 0.2 and more) and, on the solution's side, the
+  pressure of the lowest layer there.  FGMRES found them one by one (300 iterations to
+  1.9e-2) and with 30 vectors a cycle not at all (0.59 after 140).  `--penalty lumped`
+  integrates the penalties at the faces' nodes (`fem.boundary.nodal_rule`), where they
+  couple no two nodes: the largest eigenvalue is 1.7 to 3.2, no Ritz value below 0.1, and
+  the first two linear solves take 14 and 19 iterations where they took 27 and 94 to 150.
+  The sweep's damping also follows the largest eigenvalue now, estimated by ten steps of
+  Lanczos at every linearization point (the power method's three steps took it for 1.7 to
+  3.2 over a solve where it was 3.4): 0.47 where it is 3.65.
+  At 20 km the lumped penalty moves the discharge from 1444 to 1436 Gt/a and the calving
+  from 1292 to 1290; its forward solve takes 2 to 11 iterations a linear solve where the
+  consistent one takes 9 to 24.
+* *The forcing.*  The first Newton step of a stage of the continuation, nearly linear,
+  takes the residual down by 100, and Eisenstat and Walker's rule then asked 9e-5 of the
+  second, which the stage's own tolerance (1e-3 of its first residual) did not need: 0.05
+  ended it.  A start interpolated to a refined mesh does the same (one Krylov iteration
+  takes out what it violates, and 1.1e-5 was asked of the next: 300 iterations for a step
+  that took the residual down by 4 %).  The tolerance is now no tighter than half of what
+  is left to the stage's, nor than a tenth of the step before's.
+
+With all of it, the 2 km step from rest (213.7 million unknowns, 64 ranks on one node with
+8 cards) converged: 46 Newton steps in the five stages of the continuation, to 5e-9 of the
+last stage's first residual, 6979 s over two jobs (5218 s in the linear solves, 11 to 147
+FGMRES iterations each, no Ritz value below zero).  In the last stage nine whole Newton
+steps in a row were refused and halved (the residual down by a quarter a step) before the
+quadratic convergence came; the line search now tries the least of the parabola through the
+residual at 0, 1/2 and 1 as well, and says what it found.  The same mesh refined once (5 km
+grid, 116 million unknowns) went through its forward solve, a gradient and a Hessian action
+on 64 ranks.  hypre built with OpenMP (the same 2.32.0 with 64-bit global indices, before
+PyMFEM's own on the library path, a rank's 8 cores) solves the collapsed problem 3.1 times
+faster with the same Krylov counts (5 km, 2 ranks).
+
+**NumPy's huge pages on many nodes** (`NUMPY_MADVISE_HUGEPAGE=0`).  The 1 km step (2.88
+billion unknowns, 64 ranks on 8 nodes) spent 730 to 1060 s a linearization point setting up
+its preconditioner, 440 to 1010 s of it in the collapsed problem's assembly on the host,
+which takes 5 to 20 s elsewhere; the ranks' main threads were nearly all in the kernel.
+NumPy asks for transparent huge pages on its large arrays (`madvise`), and on these nodes
+(`defrag=madvise`) the kernel then compacts memory at every such page fault once free memory
+is fragmented: 677 compaction stalls and 220 000 page migrations on a node in 10 s, and no
+huge page got.  A conversion of 40 million entries from COO to CSR took 29.5 s there, and
+2.0 s with `NUMPY_MADVISE_HUGEPAGE=0`.  With it the set-up takes 67 s, 19 s of it the
+collapsed problem.  `ColumnStokes` prints the seconds of every step of that assembly, and of
+the frame of the bed, on the slowest and the fastest rank.
+
+**The shelves' stiffness taken onto a finer mesh** (`--friction-from`).  At 2 km the forward
+solve above had ice at 33 km/a on 1800 km^2 of floating ice by the Siple Coast's grounding
+line, beside a shelf at 1 km/a.  The inversion (`real_a10f`, and `real_a10g` with its prior
+of 0.7) had put the shelves' log stiffness at -4 to -5 on a few nodes there, where 98 % of its
+shelf nodes lie between -1.7 and 1.6: its 10 km cells hemmed in a pocket of floating ice,
+and only ice a million times softer let it move as observed.  On 2 km cells the pocket is
+open.  `parameter_from_run` keeps the stiffness it takes from a run within that run's 1 and
+99 %: the tails compensate for the run's own grid (at 20 km the discharge moves from 1436 to
+1453 Gt/a).
+
+**A realistic inversion** (`--noise-floor`, `--prior matern`).  Two settings of the paper's
+observed problem do not carry over to the shelves and fine margins.  Its noise, 10 % of
+the speed plus an epsilon, is 0.003 m/a at a node that does not move, so the nearly
+stagnant nodes carry most of the misfit: on the adapted mesh the inversion slowed the whole
+sheet to fit them.  `--noise-floor 5` adds 5 m/a in quadrature, the size of the velocity
+maps' own errors.  Its prior, `(-gamma Laplacian + delta)^-2` at gamma 10 and delta 1e-5,
+has a pointwise std of about 25 in beta, and where the data say little the Laplace
+posterior is that prior.  At 40 km the MAP point has a frozen bed near Ross Island (beta
+at its cap, where the speed no longer depends on it); a posterior sample put beta at -50
+there and the ice at 2.4 million m/a, and the samples of the predictions were bimodal.
+`--prior matern` is a Matern prior of `--prior-std` and `--prior-corr` (2 and 150 km here)
+centred on the mean friction of the driving stress, with theta 0 on the shelves.
+`--prior-std-shelf` gives the shelves' log stiffness a std of its own: the prior's operator
+is multiplied by `--prior-std / --prior-std-shelf` at the shelves' nodes, which leaves the
+correlation length as it is and moves the std from one value to the other within about
+that length of the grounding line.  A shelf's speed goes as `exp(-3 theta)`, so a std of 2
+lets it change by a factor of 400.
+Gauss-Newton starts from the friction of the driving stress fitted six times to the
+observed speed (`--init fit:6`); started from the 40 km MAP point of the paper's prior, the
+cost was the new prior's term.
+
+**From an inversion to a finer mesh** (`scale.py --friction-from`).  The parameter of the
+MAP point is interpolated linearly between the run's nodes (the nearest of them outside).
+A joint inversion's parameter is the friction at the nodes that touch a grounded cell of
+its grid and the log stiffness at the others.  Each is taken from its own nodes onto the
+new mesh's nodes of the same kind, because the grounding line lies elsewhere on a finer
+grid.  One field interpolated across both blends them there: from the 10 km run onto 5 km
+cells, 7082 nodes came out more than 0.5 off in the log, by up to 5.9: 5695 of them shelf
+nodes given part of the friction, 1387 grounded ones given part of the stiffness.
+
+**What was checked.**  The gradient and the linearized state against finite differences
+(first order in the step) and the symmetry of the Gauss-Newton Hessian, with the shelves
+(40 km: 1.7e-3 and 1.5e-4 at a step of 1e-4, symmetric to 4e-14), on the adapted mesh
+(8.7e-4 and 1.0e-4, 1.4e-14) and with the shelves' stiffness (1.2e-3 and 1.1e-4, 7e-12);
+the assembled Jacobian against a finite difference of the residual on a uniform and an
+adapted mesh (2.9e-7 and 2.3e-7 at 1e-4, falling with the step); the two solvers on the
+same problem with shelves (the same discharge to the last digit printed).
+
+**Three inversions of the observed velocities with the shelves** (the commands above;
+`real20` is `real_a10f`'s setting on a uniform 20 km mesh, the friction alone):
+
+| | real40 | real20 | real_a10f |
+|---|---|---|---|
+| mesh | 40 km, 3 layers | 20 km, 1 layer | adapted, 10 to 80 km, 1 layer |
+| parameter | friction, 8006 | friction, 31 396 | friction 26 154, shelves' stiffness 13 460 |
+| prior; noise | the paper's | Matern, std 2, 150 km; floor 5 m/a | the same |
+| MAP point | 15 GN, 598 CG | 17 GN, 349 CG | 19 GN, 587 CG |
+| shelves: modelled / observed speed, median (area-weighted) | 2.30 (2.56) | 1.63 (1.86) | 0.98 (0.95) |
+| grounded ice, the same | 0.93 (0.60) | 1.00 (0.74) | 0.79 (0.69) |
+| discharge of the grounded ice at the MAP point | 2379 Gt/a | 1672 Gt/a | 1160 Gt/a |
+| calving at the MAP point | 3481 Gt/a | 2998 Gt/a | 1514 Gt/a |
+| posterior's misfit Hessian | sparse, 36 products | sparse, 144 products | low rank, 4550 eigenpairs |
+
+The discharge observed is about 2000 Gt/a and the calving 1089 +- 139 Gt/a (Rignot et al.
+2013).  Inverting the shelves' stiffness brings their speed to the observed one and the
+calving at the MAP point from 2998 to 1514 Gt/a, 430 Gt/a above the observed where it was
+1900; where the shelves keep their temperature's stiffness they run 1.6 to 2.6 times too
+fast.  The grounded ice is too slow where it is fast, narrow outlets in
+10 km cells, and its discharge is low.  At the fronts of Thwaites' and Pine Island's shelves
+13 nodes run faster than any observation (to 11.9 km/a against 4.5).
+
+**Point spread functions where they are local.**  On `real20` the sparse Hessian from 144
+products (combs 240 km apart, entries within 120 km, 103 a row) gives the Hessian's own
+products to 0.5 % on white vectors and on prior samples, and the posterior's std of beta
+falls from 2.01 to 1.21 (the rms over the nodes).  The columns are stretched along the flow
+(median aspect 1.48, the long axis 5 degrees from the flow) and 2.4 times as wide under more
+than 3 km of ice as under less than 1 km.  On `real_a10f` the same construction at a 100 km
+reach is 49.6 % off on white vectors and 87.9 % on prior samples, and the matrix with the
+prior has 214 negative eigenvalues: 20.9 % of the combs' response lies more than 100 km from
+every tooth, 19.9 % of it on the shelves' nodes and 0.9 % on the grounded ones.  A shelf is a
+membrane, and its stiffness at one node moves the whole shelf.  That run's posterior is the
+low rank's (2114 eigenvalues above 1).
+
+**Point spread functions against the low rank at 5 km** (`hessian_compare.py`, its record in
+`out/real_a5n_psf/compare*/compare.json`).  The 5 km inversion with one normal per node has
+141 233 parameters, 54 533 of them on the shelves, and a Hessian whose eigenvalues against the
+prior reach 6747, 16 967 of them above 1 (the low rank of its Laplace approximation: 17 570
+columns, 35 140 products).  Combs 240 km apart (2304 products) give every node's column within
+120 km; 17.5 % of their response lies beyond 120 km of every tooth, 15.5 % on the shelves.  In
+the quadratic form of prior samples, `|v^T (H~ - H) v| / v^T H v`:
+
+| approximation | products | error | least eigenvalue against R | CG iterations on (H + R) w = b to 1e-8 |
+|---|---|---|---|---|
+| the prior alone | 0 | | | 541 |
+| low rank, 1070 / 4070 / 8070 columns | 2140 / 8140 / 16 140 | 0.55 / 0.25 / 0.13 | | 391 / 190 / 102 |
+| PSF (`psf_from_combs`), sample points 20 km apart | 144 | 0.080 | -690 | over 300 with 1037 R |
+| every column within 120 km | 2304 | 0.086 | -608 | 292 with 913 R |
+| the same, tapered (`taper=True`) | 2304 | 0.027 | -11.5 | 213 with 18.3 R |
+| tapered, grounded ice alone | 2304 | 0.41 | +0.0045 | over 300 |
+
+The PSF reads the quadratic form a hundred times cheaper than the low rank, but no sparse
+approximation is positive against the prior (`H~ + R` needs its eigenvalues above -1): the
+data outweigh the prior up to 6747 times, so errors of a few per cent are tens of the
+prior's precision, a cut-off is no positive definite kernel, and on the shelves the combs read
+each other's tails.  Wendland's taper (the Schur product of ensemble Kalman filters) makes
+exact columns positive on grounded ice; clipping negative eigenpairs (1821 below -1 with the
+shelves), low ranks of what a sparse matrix leaves and grounded ice alone did not give a
+positive approximation that preconditions better than the low rank.  Shifted by a multiple of
+the prior, the tapered matrix is the best preconditioner per product (213 iterations from 2304
+products; the low rank needs 4000 to 8000), but no posterior.  A PSF posterior here needs an
+operator positive by construction (the square roots of symbols, as in
+`applications/marmousi/psf.py`) and the shelves taken apart.
+
+**The predictions and their uncertainty** (Gt/a): at the MAP point with the linearized
+posterior std `sqrt(g^T Gamma_post g)`, then the mean (std) of posterior samples pushed
+through the nonlinear problem.  `real_a10g` is `real_a10f` with `--prior-std-shelf 0.7`,
+from its MAP point (14 GN, 480 CG; 1864 eigenvalues above 1):
+
+| | real20 | real_a10f (the shelves' std 2) | real_a10g (the shelves' std 0.7) |
+|---|---|---|---|
+| discharge of the grounded ice | 1672 +- 43; 1831 (39) | 1160 +- 33; 1351 (72), 4 samples | 1122 +- 30; 1261 (49) |
+| across the grounding line | 1031 +- 11; 1072 (10) | 674 +- 21; 705 (9) | 640 +- 18; 659 (19) |
+| calving | 2998 +- 7; 3029 (7.5) | 1514 +- 119; 3998 to 10 797 | 1523 +- 90; 1855 (181) |
+| Totten Glacier's discharge | 61.5 +- 2.1; 64.2 (3.5) | 40.7 +- 5.1; 41.4 (3.3) | 37.1 +- 4.6; 37.4 (3.7) |
+
+The friction alone gives tight predictions of a model whose shelves run 1.6 times too fast:
+its calving is three times the observed, with a std of 7 Gt/a.  With the shelves' stiffness
+inverted the calving at the MAP point is near the observed, and uncertain.  Under the
+friction's prior (std 2 on theta) the samples' calving is 2.6 to 7 times the MAP point's,
+which the linearized std (119 Gt/a) does not see, and 4 of the 16 samples ended: two forward
+solves did not converge in 40 Newton steps (after nearly two hours each, the parameter
+walked from the MAP point in pieces), two were unfinished when four jobs' two hours ran out,
+and eight were not begun.  A shelf's speed goes as `exp(-3 theta)`, and the stiffness at the
+fronts keeps a std of 0.98 after the data (1.72 before).  With a std of 0.7 on the shelves'
+stiffness the MAP point hardly moves (calving 1523 Gt/a, the shelves at 0.97 of the observed
+speed), every sample solves in 3 to 4 minutes, and the calving is 1855 +- 181 Gt/a over 16
+samples, above the MAP point by more than three times its linearized std.  In every run the
+samples' discharge is above the MAP point's, by 1 to 16 %: the sliding speed goes as
+`exp(-beta)`, and the mean of an exponential exceeds the exponential of the mean.

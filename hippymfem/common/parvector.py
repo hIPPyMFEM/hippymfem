@@ -119,6 +119,13 @@ def allreduce(comm, value, op=MPI.SUM):
     4609434218613702656 on rank 0).  Integers up to 2^53 are exact; an integer comes
     back where ``value`` was one and the result is whole.
     """
+    if op in (MPI.LAND, MPI.LOR, MPI.LXOR):
+        # the standard defines the logical operations on integers only, and Open MPI 5
+        # refuses them on doubles (MPI_ERR_OP): every rank's truth goes as an integer
+        flag = np.array([int(bool(value))], dtype=np.int64)
+        res = np.empty(1, dtype=np.int64)
+        comm.Allreduce(flag, res, op=op)
+        return int(res[0])
     buf = np.array([float(value)], dtype=np.float64)
     out = np.empty(1, dtype=np.float64)
     comm.Allreduce(buf, out, op=op)

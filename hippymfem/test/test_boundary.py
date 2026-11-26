@@ -40,6 +40,7 @@ from hippymfem.fem.boundary import (
     assemble_boundary_matrix,
     assemble_boundary_vector,
     get_boundary_batches,
+    nodal_rule,
 )
 from hippymfem.fem.spaces import FunctionSpace
 from hippymfem.modeling.variables import ADJOINT, PARAMETER, STATE
@@ -492,6 +493,32 @@ def test_rank_without_boundary_elements():
           "(1^T M 1 = %.15f, %.15f; boundary elements per rank %s)" % (area1, area2, ne))
 
 
+def test_nodal_rule():
+    """The rule at the nodes of the faces (``nodal_rule(order)``, Gauss-Lobatto): the boundary
+    mass matrix of an H1 space of that order is diagonal (it couples no two nodes), and its
+    diagonal is the consistent mass's row sums, the integrals of the basis functions (with
+    MFEM's nodal basis at the Gauss-Lobatto points, exactly), which add up to the face's area."""
+    if RANK == 0:
+        print("the rule at the nodes of the faces")
+    pm = mfem.ParMesh(COMM, mfem.Mesh.MakeCartesian3D(3, 2, 3, mfem.Element.HEXAHEDRON, 1.5, 1.0, 1.0))
+    V = FunctionSpace.H1(pm, 2)
+    loc = V.local_values(V.vector())
+    mats = []
+    for deg in (5, nodal_rule(2)):
+        bb = get_boundary_batches(pm, deg, [1])
+        K = BoundaryKernel(lambda u, m, p, x, n: u.val * p.val, [V, V, V], bb)
+        mats.append(assemble_boundary_matrix(V, V, bb.groups, K.element_matrices(2, 0, [loc, loc, loc])))
+    Mc, Mn = (to_dense(M) for M in mats)
+    ones = np.ones(Mc.shape[0])
+    off = Mn - np.diag(np.diag(Mn))
+    check("the nodal rule's boundary mass is diagonal",
+          float(np.abs(off).max()) < 1e-13 * float(np.abs(Mn).max()), "(largest off-diagonal %.2e)" % float(np.abs(off).max()))
+    rs = float(np.abs(Mn @ ones - Mc @ ones).max())
+    check("its diagonal is the consistent mass's row sums", rs < 1e-13, "(%.2e)" % rs)
+    area = float(ones @ Mn @ ones)
+    check("and adds up to the face's area", abs(area - 1.5) < 1e-12, "(%.15f)" % area)
+
+
 def test_streamed_pass_with_boundary():
     """A linearization point assembled by the streamed shared pass carries the
     boundary residual's blocks too.
@@ -590,6 +617,7 @@ def main():
     test_prescribed_flux()
     test_dirichlet_plus_robin()
     test_rank_without_boundary_elements()
+    test_nodal_rule()
     test_streamed_pass_with_boundary()
     test_point_normals_1d()
     test_rank_without_boundary_elements_true_dofs()

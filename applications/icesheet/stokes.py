@@ -53,7 +53,7 @@ from hippymfem.common.linalg import hypre_to_scipy, scipy_to_hypre, take_ownersh
 from hippymfem.common.parvector import ParVector
 from hippymfem.fem.assemble import assemble_matrix, assemble_vector
 from hippymfem.fem.csrassemble import assemble_matrix_csr
-from hippymfem.fem.boundary import BoundaryKernel, assemble_boundary_vector, get_boundary_batches
+from hippymfem.fem.boundary import BoundaryKernel, assemble_boundary_vector, get_boundary_batches, nodal_rule
 from hippymfem.fem.elementbatch import get_batches
 from hippymfem.fem.kernel import QuadratureKernel
 from hippymfem.modeling.PDEProblem import PDEProblem
@@ -64,6 +64,11 @@ import antarctica as an
 U, P, M, B, V, Q = range(6)
 GLEN = an.GLEN_N
 RHO_ICE = 0.91                        # Gt per km^3: a flux in km^3/a times this is in Gt/a
+#: a (years): the time step of the buoyancy spring of a shelf's base, rho_w g dt (u . n)(v . n),
+#: the water's pressure at the base displaced by dt u . n (Durand et al., J. Geophys. Res. 114,
+#: 2009, in a diagnostic solve): it holds the vertical motion of a column that floats, which
+#: nothing else holds in the Newton systems' blocks of the columns
+SHELF_DT = 1.0
 
 
 # ------------------------------------------------------------------ densities
@@ -103,6 +108,37 @@ def make_base_density(gamma, cap=None):
         land = gamma * jnp.dot(u.val, v.val)
         return jnp.where(n[2] < -0.5, bed, land)
     return base
+
+
+def make_penalty_density(gamma):
+    """The penalties of :func:`make_base_density` alone (``u . n`` on the bed, ``u`` on the land
+    margins), for a kernel of their own on the rule at the faces' nodes (``penalty="lumped"``)."""
+    def penalty(u, p, m, b, v, q, x, n):
+        return gamma * jnp.where(n[2] < -0.5, jnp.dot(u.val, n) * jnp.dot(v.val, n), jnp.dot(u.val, v.val))
+    return penalty
+
+
+def make_shelf_density(k_spring=None):
+    """The base of a floating shelf: no friction, and the buoyancy spring
+    ``rho_w g SHELF_DT (u . n)(v . n)`` (the water's pressure itself is the marine density's,
+    a load).  The grounding line is where the bed's faces meet the shelves', on the edges of
+    the grid's cells."""
+    k_spring = an.RHO_W_G * SHELF_DT if k_spring is None else float(k_spring)
+
+    def shelf(u, p, m, b, v, q, x, n):
+        return k_spring * jnp.dot(u.val, n) * jnp.dot(v.val, n)
+    return shelf
+
+
+def make_gl_flux_density(region):
+    """``-v . grad(chi)`` in ``region``, with ``chi`` in the slot of the rate factor: for the
+    indicator ``chi`` (1 at the nodes of the grounded ice, the grounding line's included; 0 at
+    the other nodes of the shelves), ``-int u . grad(chi) dx`` over the shelves' first row of
+    cells is the flux of ice across the grounding line, less what crosses the surface and the
+    base of that row (an accumulation of a few dm/a against a flux through the ice's thickness)."""
+    def dens(u, p, m, b, v, q, x):
+        return -jnp.dot(v.val, b.grad) * region_weight(region, x)
+    return dens
 
 
 def marine_density(u, p, m, b, v, q, x, n):
@@ -158,7 +194,130 @@ def column_partition(columns, nparts):
     return part
 
 
+def touches_grounded(g, xy):
+    """Whether each point ``(n, 2)`` (km) touches a cell of grounded ice of the grid ``g``:
+    inside it, or on its edges (the grounding line's nodes are grounded).  A joint inversion's
+    parameter is the friction at these points and the shelves' log stiffness at the others."""
+    gr = g.ice & ~getattr(g, "floating", np.zeros_like(g.ice))
+    fx, fy = (xy[:, 0] - g.xn[0]) / g.h, (xy[:, 1] - g.yn[0]) / g.h
+    out = np.zeros(xy.shape[0], bool)
+    for dx in (-1e-6, 1e-6):
+        for dy in (-1e-6, 1e-6):
+            I, J = np.floor(fx + dx).astype(np.int64), np.floor(fy + dy).astype(np.int64)
+            ok = (I >= 0) & (I < g.nx) & (J >= 0) & (J < g.ny)
+            out[ok] |= gr[J[ok], I[ok]]
+    return out
+
+
+def parameter_from_run(folder, pb, xy, comm):
+    """The parameter of the MAP point of the run in ``folder`` (its ``map.npy``: x, y, value)
+    at the points ``xy`` (``(n, 2)``, km) of the parameter of ``pb``: linear between the run's
+    nodes, the nearest of them outside.  A joint inversion's ``map.npy`` holds the log friction
+    at the nodes that touch a grounded cell of its grid and the shelves' log stiffness at the
+    others (``touches_grounded``).  Each is taken from its own nodes onto the nodes of the same
+    kind here, so that neither is blended into the other across the grounding line, whose
+    place differs from grid to grid; the shelves of a run that did not invert their stiffness
+    keep the temperature's (theta 0).  The shelves' stiffness is kept within the 1 and 99 % of
+    the run's own: its tails compensate for its grid's grounding line."""
+    from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
+
+    if comm.rank == 0:
+        was = json.load(open(os.path.join(folder, "args.json")))
+        src = np.load(os.path.join(folder, "map.npy"))
+        kind = np.ones(src.shape[0], bool)                   # the friction's nodes
+        if was.get("shelf_rheology", "fixed") == "invert":
+            kind = touches_grounded(an.load_grid(was["grid"], int(round(2 * was["cell"]))), src[:, :2])
+    src, kind = comm.bcast((src, kind) if comm.rank == 0 else None)
+    mine = pb.grounded_points(xy) if pb.shelf_rheology else np.ones(xy.shape[0], bool)
+    out = np.zeros(xy.shape[0])
+    for want in (True, False):
+        at, of = np.nonzero(mine == want)[0], kind == want
+        if not at.size or not (want or of.any()):
+            continue
+        if of.sum() < 3:
+            raise RuntimeError("the run in %s has too few %s nodes to take this problem's from"
+                               % (folder, "friction" if want else "shelf stiffness"))
+        v = LinearNDInterpolator(src[of, :2], src[of, 2])(xy[at])
+        far = ~np.isfinite(v)
+        if far.any():
+            v[far] = NearestNDInterpolator(src[of, :2], src[of, 2])(xy[at][far])
+        if not want:
+            # the shelves' log stiffness within the 1 and 99 % of the run's own: its tails are where its
+            # grid's grounding line made it compensate (real_a10f: -5 at a pocket of floating ice by the
+            # Siple Coast that its 10 km cells hemmed in; on 2 km cells the pocket opened and that ice,
+            # 1e6 times softer, ran at 33 km/a beside a shelf at 1)
+            v = np.clip(v, *np.percentile(src[of, 2], [1.0, 99.0]))
+        out[at] = v
+    return out
+
+
 # ------------------------------------------------------------- the problem
+#: the Jacobian's bed, land and shelf-base terms on the dofs of each face's own nodes
+#: (``FaceTable``): their densities (make_base_density, make_penalty_density,
+#: make_shelf_density) take values and no gradients, so the other dofs of the adjacent
+#: hexahedron, whose shape functions vanish on the face, hold exact zeros: 8/9 of the 81 x 81
+#: entries of a Q2 face (960 million a Newton step at 5 km), computed, copied to the host and
+#: summed with ``np.add.at`` for nothing.  Checked on each group's first matrices.  On with
+#: ``ICESHEET_FACE_DOFS=1``.
+FACE_DOFS = os.environ.get("ICESHEET_FACE_DOFS", "0") == "1"
+
+
+class FaceTable:
+    """A boundary group's dof table (``BoundarySpaceTables``) restricted to the dofs whose
+    shape functions do not vanish at its quadrature points (the face's own nodes), as
+    ``add_boundary_entries`` reads it (``group``, ``nd_total``, ``edofs``, ``signs``), and
+    :meth:`restrict` to take the element matrices of the whole table to these dofs."""
+
+    def __init__(self, table, keep):
+        self.table, self.keep = table, keep
+        self.group = table.group
+        self.nd_total = int(keep.shape[1])
+        self.edofs = np.ascontiguousarray(np.take_along_axis(table.edofs, keep, axis=1))
+        self.signs = np.ascontiguousarray(np.take_along_axis(table.signs, keep, axis=1))
+        self.checked = False
+        self._dev = None
+
+    @classmethod
+    def of(cls, table, tol=1e-12):
+        """The table on its faces' own dofs, or None where that is all of them or the faces
+        do not all have as many."""
+        N = np.abs(np.asarray(table.N))                              # (faces, points, nodes)
+        if N.size == 0:
+            return None
+        on = N.max(axis=1) > tol * max(float(N.max()), 1e-300)
+        nf = on.sum(axis=1)
+        if not np.all(nf == nf[0]) or int(nf[0]) >= table.nd:
+            return None
+        node = np.nonzero(on)[1].reshape(on.shape[0], int(nf[0]))
+        keep = np.concatenate([c * table.nd + node for c in range(table.vdim)], axis=1)
+        return cls(table, keep)
+
+    def restrict(self, m, elements=None):
+        """``m[e][keep[e]][:, keep[e]]`` for every face ``e`` (of the stretch ``elements = (start,
+        stop)`` of the group, for a chunk of it); the first time, with the check that what is
+        left out is zero (a RuntimeError if it is not)."""
+        a, b = (0, None) if elements is None else elements
+        if isinstance(m, np.ndarray):
+            k = self.keep[a:b]
+            r = np.take_along_axis(np.take_along_axis(m, k[:, :, None], axis=1), k[:, None, :], axis=2)
+            xp = np
+        else:
+            import jax.numpy as jnp
+
+            if self._dev is None:
+                self._dev = jnp.asarray(self.keep)
+            k = self._dev[a:b]
+            r = jnp.take_along_axis(jnp.take_along_axis(m, k[:, :, None], axis=1), k[:, None, :], axis=2)
+            xp = jnp
+        if not self.checked:
+            whole, kept = float(xp.sum(xp.abs(m))), float(xp.sum(xp.abs(r)))
+            if abs(whole - kept) > 1e-12 * max(whole, 1e-300):
+                raise RuntimeError("FaceTable: the entries outside the faces' dofs are not zero (%.3e of %.3e); "
+                                   "set ICESHEET_FACE_DOFS=0" % (whole - kept, whole))
+            self.checked = True
+        return r
+
+
 class ForwardStopped(Exception):
     """The forward solve stopped at its deadline with its iterate saved (see
     ``IceSheet.set_checkpoint``); the same call in a later job continues it."""
@@ -180,6 +339,13 @@ class IceSheet(PDEProblem):
         Order of the friction field on the footprint (1 or 2).
     gamma : float
         Penalty (MPa a / km) for ``u . n = 0`` on the bed and ``u = 0`` on land margins.
+    penalty : "consistent" or "lumped"
+        The rule that integrates the penalty: the faces' Gauss rule with the friction, or
+        ("lumped") the Gauss-Lobatto rule at the faces' nodes, with which the penalty couples
+        no two nodes.  The consistent one ties the normal velocities of neighbouring columns
+        with the penalty's 1e6, which neither the matrix-free solver's solves on the columns
+        nor its Schur complement of the columns hold: on steep beds at 2 km that left
+        eigenvalues of the preconditioned system at 0.005 and below zero.
     eps_strain : float
         Strain-rate floor (1/a) of Glen's law.
     solver : object with ``factorize(J)`` and ``solve(x, b)``
@@ -191,11 +357,28 @@ class IceSheet(PDEProblem):
     """
 
     def __init__(self, columns, comm, refine=0, order=2, gamma=1e6, eps_strain=1e-5,
-                 solver=None, verbose=True, partition="metis", friction_cap=None, on_mesh=None, friction_order=1):
+                 solver=None, verbose=True, partition="metis", friction_cap=None, on_mesh=None, friction_order=1,
+                 fine_grid=None, shelf_rheology=False, penalty="consistent", penalty_normals="face",
+                 fine_geometry_always=False):
         t0 = time.time()
         self.comm = comm
+        if penalty not in ("consistent", "lumped"):
+            raise ValueError("penalty is 'consistent' or 'lumped'")
+        if penalty_normals not in ("face", "node"):
+            raise ValueError("penalty_normals is 'face' or 'node'")
+        # penalty_normals="node" with the faces' Gauss rule: the node normals interpolated at the Gauss points
+        # (``_gauss_node_normals``, 2026-11-24); with the rule at the nodes, each node's own (``_node_normals``)
+        self.penalty = penalty
+        self.penalty_normals = penalty_normals
         self.columns = columns
         self.verbose = verbose and comm.rank == 0
+        #: floating shelves in the mesh (a grid with them, antarctica.Bedmap3Grid)
+        self.has_shelves = bool(getattr(columns, "has_shelves", False))
+        #: the parameter holds the log of the shelves' stiffness on them too (``B exp(theta)``): the
+        #: footprint is all the ice's, the friction on its grounded part and theta on its shelves
+        self.shelf_rheology = bool(shelf_rheology) and self.has_shelves
+        footprint = "all" if self.shelf_rheology else "grounded"
+        grounded = getattr(columns, "grounded", None)
         if partition == "columns" and comm.size > 1:
             # whole columns on a rank: the strong vertical coupling of a thin ice sheet
             # then stays inside a subdomain (see BlockJacobiCuDSS)
@@ -204,12 +387,17 @@ class IceSheet(PDEProblem):
             self.mesh = mfem.ParMesh(comm, columns.mesh3d(), part.GetData())    # PyMFEM wants the pointer
             # the footprint cut as the columns are: a rank then holds the footprint node under
             # each of its bed nodes, and the map between them (_footprint_map) asks nothing of
-            # the ranks that are not its neighbours
-            part = mfem.intArray(cut.tolist())
-            self.mesh2 = mfem.ParMesh(comm, columns.mesh2d(), part.GetData())
+            # the ranks that are not its neighbours.  The footprint is the grounded cells';
+            # where some rank holds only shelves it is cut by MFEM, and the map asks every rank
+            cut2 = cut if not self.has_shelves or self.shelf_rheology else cut[grounded]
+            if np.unique(cut2).size == comm.size:
+                part = mfem.intArray(cut2.tolist())
+                self.mesh2 = mfem.ParMesh(comm, self._mesh2d(footprint), part.GetData())
+            else:
+                self.mesh2 = mfem.ParMesh(comm, self._mesh2d(footprint))
         else:
             self.mesh = mfem.ParMesh(comm, columns.mesh3d())
-            self.mesh2 = mfem.ParMesh(comm, columns.mesh2d())
+            self.mesh2 = mfem.ParMesh(comm, self._mesh2d(footprint))
         if on_mesh is not None:
             on_mesh(self.mesh, 0)             # the mesh of the columns, before it is refined
         for k in range(refine):
@@ -218,6 +406,13 @@ class IceSheet(PDEProblem):
             if on_mesh is not None:
                 on_mesh(self.mesh, k + 1)
         self.refine = refine
+        #: the grid whose base and surface the refined mesh's vertices are put on (None: the
+        #: columns' own, interpolated by the refinement)
+        #: (``fine_geometry_always``: also without a refinement, the vertices on ``fine_grid``'s base and surface where
+        #: they lie on its nodes: the coarse level of ``multilevel.TwoLevelStokes`` takes the fine level's geometry so)
+        self.fine_grid = fine_grid if (refine or fine_geometry_always) else None
+        if self.fine_grid is not None:
+            self._fine_geometry(fine_grid)
         self.order = order
         self.Vv = hm.FunctionSpace.H1(self.mesh, order, vdim=3)
         # one P1 space for the pressure, the friction on the 3D mesh and the rate
@@ -241,33 +436,64 @@ class IceSheet(PDEProblem):
         attrs = set(int(a) for a in self.mesh.bdr_attributes.ToList())
         attrs = set().union(*comm.allgather(attrs))
         base = [a for a in (an.Columns.BED, an.Columns.LAND) if a in attrs]
-        # the bed and the land margins depend on the state; the ocean's pressure does not
+        # the bed, the shelves' base and the land margins depend on the state; the ocean's
+        # pressure does not
         self.base_batches = get_boundary_batches(self.mesh, self.qdeg, base, comm, space=self.Vv)
         #: the largest friction coefficient (MPa a/km), approached smoothly; None: exp(beta)
         self.friction_cap = None if friction_cap is None else float(friction_cap)
-        self.base_kernel = BoundaryKernel(make_base_density(self.gamma, self.friction_cap), spaces, self.base_batches)
+        lumped = self.penalty == "lumped"
+        if not lumped and self.penalty_normals == "node":
+            # the Gauss rule's penalty (and the friction's tangential part) on one continuous normal field
+            self.node_normal_turn = self._gauss_node_normals(self.base_batches, base)
+        self.base_kernel = BoundaryKernel(make_base_density(0.0 if lumped else self.gamma, self.friction_cap), spaces,
+                                          self.base_batches)
         self.bdr = [(None, self.base_batches, self.base_kernel)]
-        if an.Columns.MARINE in attrs:
-            bb = get_boundary_batches(self.mesh, self.qdeg, [an.Columns.MARINE], comm, space=self.Vv)
+        self.penalty_batches = self.penalty_kernel = None
+        if lumped:
+            # the penalties at the nodes of the faces: a kernel of their own beside the friction's
+            self.penalty_batches = get_boundary_batches(self.mesh, nodal_rule(order), base, comm, space=self.Vv)
+            if self.penalty_normals == "node":
+                self.node_normal_turn = self._node_normals(self.penalty_batches)
+            self.penalty_kernel = BoundaryKernel(make_penalty_density(self.gamma), spaces, self.penalty_batches)
+            self.bdr.append((None, self.penalty_batches, self.penalty_kernel))
+        #: the shelves' base: a kernel of its own (no friction, the buoyancy spring) that goes into
+        #: the velocity block with the bed's (``state_boundaries``)
+        self.shelf_batches = self.shelf_kernel = None
+        if an.Columns.SHELF in attrs:
+            self.shelf_batches = get_boundary_batches(self.mesh, self.qdeg, [an.Columns.SHELF], comm, space=self.Vv)
+            self.shelf_kernel = BoundaryKernel(make_shelf_density(), spaces, self.shelf_batches)
+            self.bdr.append((an.Columns.SHELF, self.shelf_batches, self.shelf_kernel))
+        self.state_boundaries = [(self.base_batches, self.base_kernel)] + (
+            [(self.penalty_batches, self.penalty_kernel)] if lumped else []) + (
+            [(self.shelf_batches, self.shelf_kernel)] if self.shelf_kernel is not None else [])
+        self.attrs = attrs
+        wet = [a for a in (an.Columns.MARINE, an.Columns.FRONT, an.Columns.SHELF) if a in attrs]
+        if wet:
+            # the sea's pressure on the margins facing the ocean and on the shelves' base
+            bb = get_boundary_batches(self.mesh, self.qdeg, wet, comm, space=self.Vv)
             self.bdr.append((an.Columns.MARINE, bb, BoundaryKernel(marine_density, spaces, bb)))
         self.bed_batches, self.bed_kernel = self.base_batches, self.base_kernel
         # the rate factor B = A^{-1/n} at the P1 nodes, from the column temperature
         self.Bfield = self.Vs.vector()
         self.Bfield.array[:] = self.rate_coefficient(self.Vs.coordinates())
+        self.B0 = self.Bfield.copy()                          # the rate factor of the temperature alone
         self.P2to3 = self._footprint_map()
+        self.Pshelf = self._shelf_map() if self.shelf_rheology else None
         self.solver = solver
         self._state0 = None                   # last converged state (warm start)
         self._ck = None                       # checkpoints of the forward solve (set_checkpoint)
         self._lin = None                      # linearization point and its blocks
+        self._face_tables = {}                # FaceTable of each boundary table, by its id (with the table)
         self.counters = dict(forward=0, newton=0, factorizations=0, solves=0, assemble_s=0.0,
                              factor_s=0.0, solve_s=0.0, adjoint=0, incremental=0)
         self.t_setup = time.time() - t0
 
     # -------------------------------------------------------------- geometry
-    def column_fields(self, xy, more=None):
+    def column_fields(self, xy, more=None, grid=None):
         """Bilinear interpolation of the grid's node fields at points ``(n, 2)`` (km), and of the
-        node fields of the dictionary ``more`` with them."""
-        g = self.columns.grid
+        node fields of the dictionary ``more`` with them (``grid``: another grid's, with the
+        same names)."""
+        g = self.columns.grid if grid is None else grid
         fx = (xy[:, 0] - g.xn[0]) / g.h
         fy = (xy[:, 1] - g.yn[0]) / g.h
         i0 = np.clip(np.floor(fx).astype(int), 0, g.nx - 1)
@@ -281,14 +507,21 @@ class IceSheet(PDEProblem):
             num = sum(wi * a[ji] * used[ji] for wi, ji in zip(w, c))
             den = sum(wi * used[ji] for wi, ji in zip(w, c))
             return num / np.maximum(den, 1e-12)
-        fields = dict({k: getattr(g, k) for k in ("s", "b", "Ts", "acc", "ghf")}, **(more or {}))
-        return {k: interp(a) for k, a in fields.items()}
+        names = ("s", "b", "Ts", "acc", "ghf") + (("node_float",) if hasattr(g, "node_float") else ())
+        fields = dict({k: getattr(g, k) for k in names}, **(more or {}))
+        out = {k: interp(a) for k, a in fields.items()}
+        out["flt"] = out.pop("node_float", np.zeros(xy.shape[0]))
+        return out
 
     def rate_coefficient(self, xyz):
-        """``B = A(T)^{-1/n}`` (MPa a^{1/n}) at points, ``T`` from the column model."""
+        """``B = A(T)^{-1/n}`` (MPa a^{1/n}) at points, ``T`` from the column model: Robin's
+        solution in grounded ice; in a shelf linear from the surface's temperature to sea water
+        at its freezing point at the base (a shelf's base melts or freezes, and its temperature
+        is the sea's), mixed by the floating fraction of the cells around a point."""
         f = self.column_fields(xyz[:, :2])
-        H = np.maximum(f["s"] - f["b"], an.H_MIN / 1e3)
-        zeta = np.clip((xyz[:, 2] - f["b"]) / H, 0.0, 1.0)
+        b, s, _ = self._geometry_at(xyz[:, :2], f)
+        H = np.maximum(s - b, an.H_MIN / 1e3)
+        zeta = np.clip((xyz[:, 2] - b) / H, 0.0, 1.0)
         from scipy.special import erf
 
         Hm = 1e3 * H
@@ -296,7 +529,53 @@ class IceSheet(PDEProblem):
         ell = np.sqrt(2.0 * an.KAPPA_ICE * Hm / a)
         T = f["Ts"] + np.sqrt(np.pi) * ell * f["ghf"] * 1e-3 / (2.0 * an.K_ICE) * (erf(Hm / ell) - erf(zeta * Hm / ell))
         T = np.minimum(T, -an.BETA_CC * Hm * (1.0 - zeta))
+        if self.has_shelves:
+            T_shelf = an.T_SEA + (np.minimum(f["Ts"], an.T_SEA) - an.T_SEA) * zeta
+            T = (1.0 - f["flt"]) * T + f["flt"] * T_shelf
         return an.rate_factor(T) ** (-1.0 / GLEN)
+
+    def _fine_geometry(self, fine):
+        """The refined mesh's vertices put on the base and the surface of the grid ``fine``
+        (a grid of the refined cells' size, from the same data): the refinement places them by
+        the columns' own geometry, bilinear across a column's cell, and here every vertex keeps
+        its height in its column, ``zeta``, on the fine grid's thickness.  The footprint and its
+        kinds of ice stay the columns': where the fine grid has no ice at a node, or ice of the
+        other kind (a node among grounded cells alone where one of the columns' cells around it
+        floats, or the reverse), the vertex keeps its place."""
+        mesh = self.mesh
+        v = mfem.Vector()
+        mesh.GetVertices(v)
+        X = np.array(v.GetDataArray()).reshape(3, -1)
+        xy = X[:2].T
+        c = self.column_fields(xy)
+        Hc = np.maximum(c["s"] - c["b"], 1e-6)
+        zeta = np.clip((X[2] - c["b"]) / Hc, 0.0, 1.0)
+        b, s, ok = self._geometry_at(xy, c, fine)
+        X[2] = np.where(ok, b + zeta * (s - b), X[2])
+        mesh.SetVertices(mfem.Vector(np.ascontiguousarray(X.ravel())))
+        n_ok, n_all = self.comm.allreduce(int(ok.sum())), self.comm.allreduce(int(ok.size))
+        if self.verbose:
+            print("    fine geometry: %d of %d vertices on the %g km grid's base and surface" % (n_ok, n_all, fine.h), flush=True)
+        self.fine_geometry = dict(grid_km=float(fine.h), vertices=n_all, moved=n_ok)
+
+    def _geometry_at(self, xy, c=None, fine=None):
+        """The base and the surface of the ice at points ``(n, 2)`` (km): the columns' grid,
+        bilinear, or where the mesh was put on a finer grid (``_fine_geometry``) that grid's at
+        the points that lie on its nodes with ice of the columns' kind; and where the latter."""
+        c = self.column_fields(xy) if c is None else c
+        fine = self.fine_grid if fine is None else fine
+        if fine is None:
+            return c["b"], c["s"], np.zeros(xy.shape[0], bool)
+        f = self.column_fields(xy, grid=fine)
+        fx, fy = (xy[:, 0] - fine.xn[0]) / fine.h, (xy[:, 1] - fine.yn[0]) / fine.h
+        I = np.clip(np.rint(fx).astype(int), 0, fine.nx)
+        J = np.clip(np.rint(fy).astype(int), 0, fine.ny)
+        on = (np.abs(fx - np.rint(fx)) < 1e-6) & (np.abs(fy - np.rint(fy)) < 1e-6) & fine.node_used[J, I]
+        # a point of a floating cell of the columns (wet: flt > 0) keeps the shelf's geometry, at flotation, unless the
+        # fine grid has it wet too: a fine node among grounded cells alone would lift a shelf's corner onto the grounded
+        # ice beside it (Ross Island's cap, 1.3 km above the sea, under a cell with no friction at its base)
+        ok = on & ((f["flt"] > 0) == (c["flt"] > 0)) & (f["s"] - f["b"] > an.H_MIN / 1e3)
+        return np.where(ok, f["b"], c["b"]), np.where(ok, f["s"], c["s"]), ok
 
     def shallow_ice(self, xy, zeta, logf):
         """The velocity ``(3, columns, levels)`` (km/a) and the pressure ``(columns, levels)``
@@ -372,10 +651,68 @@ class IceSheet(PDEProblem):
         self.bed_tdofs = bed
         return scipy_to_hypre(csr, col_starts=np.array([off2, off2 + n2]))
 
+    def _mesh2d(self, footprint):
+        try:
+            return self.columns.mesh2d(footprint=footprint)
+        except TypeError:                                        # a mesh of columns of another kind
+            return self.columns.mesh2d()
+
+    def _shelf_map(self):
+        """The parallel matrix copying a footprint field onto the P1 nodes of the 3D mesh that lie
+        on the shelves alone (every node of their columns; not those of the grounding line, whose
+        footprint node is the friction's): the log of the shelves' stiffness, ``theta``."""
+        comm, g, Vm = self.comm, self.columns.grid, self.Vm
+        step = g.h / 2 ** self.refine / self.friction_order
+
+        def keys(xy):
+            k = np.rint((xy - np.array([g.xn[0], g.yn[0]])) / step).astype(np.int64)
+            return k[:, 0] * 10 ** 7 + k[:, 1]
+        off2, n2 = Vm.fes.GetMyTDofOffset(), Vm.fes.GetTrueVSize()
+        v = Vm.vector()
+        v.array[:] = off2 + np.arange(n2, dtype=np.float64)
+        allg = np.rint(Vm.local_values(v)).astype(np.int64)
+        allk = keys(Vm._node_coordinates())
+        order = np.argsort(allk)
+        allk, allg = allk[order], allg[order]
+        X = self.Vs.coordinates()
+        rows = np.nonzero(self.floating_points(X[:, :2]))[0]
+        kr = keys(X[rows, :2])
+
+        def under(allk):
+            pos = np.minimum(np.searchsorted(allk, kr), max(allk.size - 1, 0))
+            return pos, bool(not rows.size or (allk.size and np.all(allk[pos] == kr)))
+        pos, found = under(allk)
+        if not comm.allreduce(found, op=MPI.LAND):
+            allk = np.concatenate(comm.allgather(keys(Vm.coordinates())))
+            allg = np.concatenate(comm.allgather(off2 + np.arange(n2, dtype=np.int64)))
+            order = np.argsort(allk)
+            allk, allg = allk[order], allg[order]
+            pos, found = under(allk)
+        if not found:
+            raise RuntimeError("a node of a shelf has no footprint node under it")
+        import scipy.sparse as sp
+
+        csr = sp.csr_matrix((np.ones(rows.size), (rows, allg[pos])), shape=(self.np, int(Vm.fes.GlobalTrueVSize())))
+        self.shelf_tdofs = rows
+        self._Pshelf_csr, self._Pshelf_cols = csr, np.array([off2, off2 + n2])
+        return scipy_to_hypre(csr, col_starts=self._Pshelf_cols)
+
+    def _set_rheology(self, m2):
+        """With ``shelf_rheology``: the rate factor of the parameter ``m2``, ``B = B0 exp(theta)``
+        on the shelves (theta = ``Pshelf m2``), the temperature's elsewhere."""
+        if not self.shelf_rheology:
+            return
+        th = self.Vs.vector()
+        self.Pshelf.Mult(m2.hypre, th.hypre)
+        self.Bfield.array[:] = self.B0.array * np.exp(th.array)
+        self._B_of = m2
+
     def to_bed(self, m2, out=None):
-        """The footprint field ``m2`` on its 3D space (the bed's nodes; zero elsewhere)."""
+        """The footprint field ``m2`` on its 3D space (the bed's nodes; zero elsewhere).  With
+        ``shelf_rheology`` the rate factor is set to the one of ``m2`` too (``_set_rheology``)."""
         out = out if out is not None else self.Vf.vector()
         self.P2to3.Mult(m2.hypre, out.hypre)
+        self._set_rheology(m2)
         return out
 
     def from_bed(self, g3, out=None):
@@ -431,6 +768,20 @@ class IceSheet(PDEProblem):
             ru.axpy(1.0, assemble_boundary_vector(self.Vv, bb.groups, k.element_vectors(V, loc)))
         return ru, rp
 
+    #: how :meth:`jacobian` makes the matrix: "hypre" (each block's triple product, the blocks
+    #: glued by hypre: a ``HypreParMatrix``), "galerkin" (``fastjac``: the same matrix through
+    #: maps made once, as host CSR, for a solver that takes it, ``factorize_csr``; one rank), or
+    #: "auto" (galerkin where it can be, hypre elsewhere)
+    jacobian_route = "hypre"
+
+    def _galerkin_route(self):
+        if self.jacobian_route == "hypre":
+            return False
+        ok = self.comm.size == 1 and hasattr(self.solver, "factorize_csr")
+        if self.jacobian_route == "galerkin" and not ok:
+            raise RuntimeError("the galerkin Jacobian needs one rank and a solver that takes host CSR (cudss)")
+        return ok
+
     def jacobian(self, u, p, m3, eps2=None):
         """The monolithic Jacobian ``[[A, B^T], [B, 0]]`` at ``(u, p)``."""
         t0 = time.time()
@@ -438,12 +789,27 @@ class IceSheet(PDEProblem):
         loc = self._loc(u, p, m3)
         groups = self.batches.groups
         k = self.kernel
+        if self._galerkin_route():
+            if getattr(self, "_galerkin", None) is None:
+                import fastjac
+
+                self._galerkin = fastjac.GalerkinJacobian(self)
+                self.counters["galerkin_setup_s"] = self._galerkin.setup_s
+
+            def make(name):
+                if name == "A":
+                    return k.element_matrices_or_chunks(V, U, loc, params=(eps2,)), self._state_boundary_blocks(loc)
+                return k.element_matrices_or_chunks(*((V, P) if name == "Bt" else (Q, U)), loc, params=(eps2,)), None
+            J = self._galerkin.assemble(make)
+            self._keep_blocks = None                      # (no blocks: the solver takes the monolithic CSR)
+            self._block_state = (u, p, m3, eps2)
+            self.counters["assemble_s"] += time.time() - t0
+            return J
         # a thunk of chunks when the element batch does not fit the device whole; the bed
         # and land entries go into the same matrix (a rank may own no such face, which
         # assembling them as a matrix of their own does not allow)
-        bb, bk = self.base_batches, self.base_kernel
         A = assemble_matrix_csr(self.Vv, self.Vv, groups, k.element_matrices_or_chunks(V, U, loc, params=(eps2,)),
-                                self.ne, boundary=(bb.tables(self.Vv), bb.tables(self.Vv), bk.element_matrices(V, U, loc)))
+                                self.ne, boundary=self._state_boundary_blocks(loc))
         Bt = assemble_matrix(self.Vv, self.Vs, groups, k.element_matrices_or_chunks(V, P, loc, params=(eps2,)), self.ne)
         Bd = assemble_matrix(self.Vs, self.Vv, groups, k.element_matrices_or_chunks(Q, U, loc, params=(eps2,)), self.ne)
         blocks = mfem.HypreParMatrixArray2D(2, 2)
@@ -456,6 +822,61 @@ class IceSheet(PDEProblem):
         self._block_state = (u, p, m3, eps2)          # for the preconditioner's Schur part
         self.counters["assemble_s"] += time.time() - t0
         return J
+
+    def _state_boundary_blocks(self, loc):
+        """``(test_tables, trial_tables, element_matrices)`` of the boundary terms of the velocity
+        block, the bed's and land's and the shelves' base's together, group after group."""
+        tt, tr, mats = [], [], []
+        for bb, bk in self.state_boundaries:
+            t = list(bb.tables(self.Vv))
+            faces = [self._face_table(table) for table in t] if FACE_DOFS else [None] * len(t)
+            if any(f is not None for f in faces):
+                m = bk.element_matrices_or_chunks(V, U, loc)
+                if callable(m):
+                    # a batch split to fit the device: each chunk is taken to its faces' dofs
+                    # before the chunks are joined, so that the whole matrices (81 x 81 a face,
+                    # and the join's copy of them) are never held at once (they did not fit
+                    # beside the factorization at 5 km with two hexahedra a column)
+                    m = self._restricted_chunks(m(), t, faces)
+                else:
+                    m = [mi if f is None else f.restrict(mi) for f, mi in zip(faces, m)]
+                t = [ti if f is None else f for f, ti in zip(faces, t)]
+            else:
+                m = list(bk.element_matrices(V, U, loc))
+            tt += t
+            tr += t
+            mats += m
+        return tt, tr, mats
+
+    def _face_table(self, table):
+        """The :class:`FaceTable` of a boundary group's table (made once), or None."""
+        got = self._face_tables.get(id(table))
+        if got is None or got[0] is not table:
+            got = self._face_tables[id(table)] = (table, FaceTable.of(table))
+        return got[1]
+
+    @staticmethod
+    def _restricted_chunks(chunks, tables, faces):
+        """The groups' element matrices from ``element_matrix_chunks``' ``(group, start, stop,
+        array)``, each chunk restricted to its faces' dofs (``faces[group]``, a FaceTable or
+        None) and brought to the host, where ``add_boundary_entries`` takes them."""
+        parts = [[] for _ in tables]
+        for g, a, b, c in chunks:
+            done = sum(x.shape[0] for x in parts[g])
+            if a != done:
+                raise RuntimeError("boundary chunks out of order: group %d from %d after %d" % (g, a, done))
+            f = faces[g]
+            parts[g].append(np.asarray(c if f is None else f.restrict(c, elements=(a, b)), dtype=np.float64))
+            del c
+        out = []
+        for g, p in enumerate(parts):
+            ne = int(tables[g].group.ne)
+            if sum(x.shape[0] for x in p) != ne:
+                raise RuntimeError("boundary chunks cover %d of %d faces in group %d"
+                                   % (sum(x.shape[0] for x in p), ne, g))
+            nd = int((faces[g] or tables[g]).nd_total)
+            out.append(np.concatenate(p, axis=0) if p else np.zeros((0, nd, nd)))
+        return out
 
     def linearization(self, u, p, m3, eps2=None):
         """What the solver factorizes at ``(u, p)``: the Jacobian, or for a solver that works
@@ -658,18 +1079,33 @@ class IceSheet(PDEProblem):
             final = si == len(stages) - 1
             r0 = r0_first if si == first else None
             rn_last = rn_resume if si == first else None
+            eta_last = None
             for k in range(max_iter):
                 t_step = time.time()
                 ru, rp = self.residual(u, p, m3, eps2)
                 rn = np.sqrt(ru.inner(ru) + rp.inner(rp))
-                if getattr(self.solver, "forcing", False):
-                    # the linear solve no more accurate than Newton's method can use (Eisenstat
-                    # and Walker): loose while the residual falls slowly, tight once it falls fast
-                    self.solver.rtol = (self.solver.rtol_loose if rn_last is None else
-                                        float(np.clip(0.9 * (rn / rn_last) ** 2, self.solver.rtol_tight, self.solver.rtol_loose)))
-                    rn_last = rn
                 if r0 is None:
                     r0 = max(rn, 1e-300)
+                if getattr(self.solver, "forcing", False):
+                    # the linear solve no more accurate than Newton's method can use (Eisenstat
+                    # and Walker): loose while the residual falls slowly, tight once it falls fast,
+                    # and no tighter than half of what is left to this stage's tolerance (their
+                    # safeguard against oversolving, up to 0.1).  A first step that takes the
+                    # residual of a nearly linear stage down by 100 asked 9e-5 of the second
+                    # otherwise, where 0.05 ended the stage: 300 Krylov iterations at 2 km
+                    eta = (self.solver.rtol_loose if rn_last is None else
+                           float(np.clip(0.9 * (rn / rn_last) ** 2, self.solver.rtol_tight, self.solver.rtol_loose)))
+                    left = max((rtol if final else 1e-3) * r0, floor) / max(rn, 1e-300)
+                    eta = max(eta, min(0.5 * left, 0.1))
+                    # and no more than ten times tighter than the step before: a first step that
+                    # only takes out what the start violates (a state interpolated to a refined
+                    # mesh against the penalties: one Krylov iteration, the residual down by 3000)
+                    # says nothing of the next (1.1e-5 was asked of it: 300 iterations for a
+                    # step that took the residual down by 4 %)
+                    if eta_last is not None:
+                        eta = max(eta, 0.1 * eta_last)
+                    self.solver.rtol = eta_last = eta
+                    rn_last = rn
                 if self.verbose and final:
                     print("    newton %2d: |r| %.3e (%.1e)" % (k, rn, rn / r0), flush=True)
                 if rn <= max((rtol if final else 1e-3) * r0, floor):
@@ -707,11 +1143,12 @@ class IceSheet(PDEProblem):
                 # if not, shorter ones are tried as long as they do better, and the best is kept
                 # (far from the solution a whole step often lowers the residual by a few percent
                 # where half of it lowers it by half)
-                alpha, best = 1.0, None
+                alpha, best, tried = 1.0, None, {}
                 for _ in range(12):
                     ut, pt = u.copy().axpy(alpha, du), p.copy().axpy(alpha, dp)
                     rut, rpt = self.residual(ut, pt, m3, eps2)
                     rt = np.sqrt(rut.inner(rut) + rpt.inner(rpt))
+                    tried[alpha] = rt
                     if best is not None and rt >= best[0] and best[0] < (1.0 - 1e-4 * best[1]) * rn:
                         break                                    # shorter is worse: the best so far
                     if best is None or rt < best[0]:
@@ -719,9 +1156,27 @@ class IceSheet(PDEProblem):
                     if rt < min(self.good_step, 1.0 - 1e-4 * alpha) * rn:
                         break
                     alpha *= 0.5
+                # where the whole step was refused and half of it taken: one more trial at the least of
+                # the parabola through the squared residual at 0, 1/2 and 1, when it lies between them
+                # (at 2 km in the last stage of the continuation every step was halved, 25 % a step)
+                if best[1] == 0.5 and 1.0 in tried:
+                    c0, ch, c1 = rn * rn, tried[0.5] ** 2, tried[1.0] ** 2
+                    qa = 2.0 * (c1 - 2.0 * ch + c0)
+                    qb = (c1 - c0) - qa
+                    if qa > 0.0:
+                        a_ = -qb / (2.0 * qa)
+                        if 0.55 <= a_ <= 0.95:
+                            ut, pt = u.copy().axpy(a_, du), p.copy().axpy(a_, dp)
+                            rut, rpt = self.residual(ut, pt, m3, eps2)
+                            rt = np.sqrt(rut.inner(rut) + rpt.inner(rpt))
+                            tried[a_] = rt
+                            if rt < best[0]:
+                                best = (rt, a_, ut, pt)
                 alpha, ut, pt = best[1:]
                 if self.verbose and final and alpha < 1.0:
-                    print("      step shortened to %.3g of Newton's" % alpha, flush=True)
+                    print("      step shortened to %.3g of Newton's (residual %s)"
+                          % (alpha, ", ".join("%.3g at %.3g" % (v / rn, k) for k, v in sorted(tried.items(), reverse=True))),
+                          flush=True)
                 u, p = ut, pt
                 its += 1
                 self.counters["newton"] += 1
@@ -773,11 +1228,19 @@ class IceSheet(PDEProblem):
             self._factorize(J)
             if getattr(self.solver, "forcing", False):
                 self.solver.rtol = self.solver.rtol_tight       # the adjoint and incremental solves
-            self._lin = {"key": key, "J": J, "u": u, "p": p, "m3": m3}
+            # (the rate factor is the parameter's with shelf_rheology: it is kept with the point)
+            self._lin = {"key": key, "J": J, "u": u, "p": p, "m3": m3, "B": self.Bfield.copy()}
         elif getattr(self, "_factored", None) is not self._lin["J"]:
             # a forward solve in between (a line search) factorized another matrix
+            self._restore_B()
             self._factorize(self._lin["J"])
         return self._lin
+
+    def _restore_B(self):
+        """The rate factor of the linearization point (with ``shelf_rheology`` a forward solve at
+        another parameter, a line search's, set its own)."""
+        if self.shelf_rheology and self._lin is not None:
+            self.Bfield.array[:] = self._lin["B"].array
 
     def solveAdj(self, adj, x, adj_rhs):
         self._at(x)
@@ -795,11 +1258,20 @@ class IceSheet(PDEProblem):
         g3 = assemble_boundary_vector(self.Vf, self.bed_batches.groups,
                                       self.bed_kernel.element_vectors(M, loc))
         self.from_bed(g3, out)
+        if self.shelf_rheology:
+            # the rate factor's derivative, B = B0 exp(Pshelf m): Pshelf^T (B * dR/dB^T lambda)
+            gB = assemble_vector(self.Vs, self.batches.groups,
+                                 self.kernel.element_vectors(B, loc, params=(self.eps2,)), self.ne)
+            gB.array[:] *= self.Bfield.array
+            gt = self.Vm.vector()
+            self.Pshelf.MultTranspose(gB.hypre, gt.hypre)
+            out.axpy(1.0, gt)
         return out
 
     def setLinearizationPoint(self, x, gauss_newton_approx=False):
         lin = self._at(x)
         if "C" not in lin:
+            self._restore_B()
             loc = self._loc(lin["u"], lin["p"], lin["m3"])
             # the domain part is zero (only the bed sees the friction); the boundary entries
             # are folded in as in the Jacobian, which also serves ranks without a bed face
@@ -809,6 +1281,17 @@ class IceSheet(PDEProblem):
                                      boundary=(bb.tables(self.Vv), bb.tables(self.Vf), bk.element_matrices(V, M, loc)))
             lin["C"] = mfem.ParMult(C3, self.P2to3)
             lin["C3"] = C3
+            if self.shelf_rheology:
+                # the shelves' stiffness: dR/dB diag(B) Pshelf
+                CB = assemble_matrix_csr(self.Vv, self.Vs, self.batches.groups,
+                                         self.kernel.element_matrices_or_chunks(V, B, loc, params=(self.eps2,)), self.ne)
+                import scipy.sparse as sp
+
+                DP = scipy_to_hypre((sp.diags(np.asarray(lin["B"].array)) @ self._Pshelf_csr).tocsr(),
+                                    col_starts=self._Pshelf_cols)
+                CBP = mfem.ParMult(CB, DP)
+                lin["C"] = take_ownership(mfem.Add(1.0, lin["C"], 1.0, CBP))
+                lin["CB"] = (CB, DP, CBP)
         self.gauss_newton_approx = bool(gauss_newton_approx)
         if not self.gauss_newton_approx:
             raise NotImplementedError("the full Hessian blocks: use gauss_newton_approx=True")
@@ -906,6 +1389,7 @@ class IceSheet(PDEProblem):
 
     def _at_check(self):
         if getattr(self, "_factored", None) is not self._lin["J"]:
+            self._restore_B()
             self._factorize(self._lin["J"])
 
     # ----------------------------------------------------------- quantities
@@ -928,28 +1412,219 @@ class IceSheet(PDEProblem):
             self._surface = dict(idx=idx, xyz=X[idx], area=area[idx])
         return self._surface
 
-    def flux_vector(self, region="all"):
+    def flux_vector(self, region="all", faces=None):
         """``f`` with ``RHO_ICE f . u`` the ice mass flux (Gt/a) out through the margins facing
-        the ocean in ``region`` (one of ``REGIONS``): rho int u . n ds."""
+        the ocean in ``region`` (one of ``REGIONS``): rho int u . n ds.  ``faces``: the
+        boundary attributes of the margins (all that face the ocean: the grounded ice's and
+        the shelves' calving fronts)."""
+        faces = tuple(a for a in (faces or (an.Columns.MARINE, an.Columns.FRONT)) if a in getattr(self, "attrs", {an.Columns.MARINE}))
         if not hasattr(self, "_flux_vecs"):
             self._flux_vecs = {}
-        if region not in self._flux_vecs:
-            bb = get_boundary_batches(self.mesh, self.qdeg, [an.Columns.MARINE], self.comm, space=self.Vv)
+        if (region, faces) not in self._flux_vecs:
+            if not faces:
+                self._flux_vecs[(region, faces)] = self.Vv.vector()
+                return self._flux_vecs[(region, faces)]
+            bb = get_boundary_batches(self.mesh, self.qdeg, list(faces), self.comm, space=self.Vv)
             k = BoundaryKernel(lambda u, p, m, b, v, q, x, n: jnp.dot(v.val, n) * region_weight(region, x),
                                self.spaces, bb)
             loc = self._loc(self.Vv.vector(), self.Vs.vector(), self.Vf.vector())
-            self._flux_vecs[region] = assemble_boundary_vector(self.Vv, bb.groups, k.element_vectors(V, loc))
-        return self._flux_vecs[region]
+            self._flux_vecs[(region, faces)] = assemble_boundary_vector(self.Vv, bb.groups, k.element_vectors(V, loc))
+        return self._flux_vecs[(region, faces)]
 
     def mass_flux(self, s, region="all"):
         """Ice mass flux (Gt/a) out through the margins facing the ocean in ``region``."""
         return RHO_ICE * self.flux_vector(region).inner(self.velocity(s))
 
+    def _node_normals(self, batches):
+        """One normal a node for the lumped penalty on ``u . n`` at the bed: each bed face's normal at
+        its nodes replaced, in ``batches`` (the Gauss-Lobatto rule at the faces' nodes), by the mean of
+        the normals of all the bed faces at the node, weighted as the rule weighs them and summed over
+        the ranks that share the node.
+
+        With the faces' own normals a node where faces of different slopes meet takes one penalty a
+        face: at a corner of four, ``u`` normal to four planes, which only ``u = 0`` is, so the
+        piecewise bilinear bed locks the ice at the cells' corners (and along their edges to one
+        direction) with the penalty's 1e6.  At 2 km the bed under the Siple Coast's ice streams slid
+        at 24 m/a at the corners and 63 m/a at the cells' centres (Totten Glacier: 9 and 121), a drag
+        that no friction offsets.  One normal a node (the mass-consistent normal of Engelman, Sani
+        and Gresho, 1982) leaves the ice free to slide along the bed, and the penalty a rank-one
+        block a node, as the matrix-free solver's frame of the bed has it.  Land margins (faces
+        within 60 degrees of the vertical) keep their no-slip penalty and do not enter the means.
+        Returns the largest angle (degrees) between a face's normal and its node's."""
+        fes = self.Vv.fes
+        gf = mfem.ParGridFunction(fes)
+        gf.Assign(0.0)
+        acc = gf.GetDataArray()
+        picks = []
+        for g, t in zip(batches.groups, batches.tables(self.Vv)):
+            if g.ne == 0:
+                picks.append(None)
+                continue
+            loc = np.argmax(t.N, axis=2)                          # the element's node at each point
+            if not np.allclose(np.take_along_axis(t.N, loc[..., None], axis=2), 1.0, atol=1e-10):
+                raise RuntimeError("the penalty's rule is not at the elements' nodes")
+            rows = np.arange(g.ne)[:, None]
+            vd = np.stack([t.edofs[rows, k * t.nd + loc] for k in range(3)], axis=-1)   # (ne, nq, 3)
+            bed = g.nor[..., 2] < -0.5
+            wn = g.wdet[..., None] * g.nor
+            for k in range(3):
+                np.add.at(acc, vd[..., k][bed], wn[..., k][bed])
+            picks.append((bed, vd))
+        tv = gf.ParallelAssemble()                                # the sums over the ranks (P^T)
+        gf.Distribute(tv)
+        acc = gf.GetDataArray()
+        turn = 0.0
+        for g, p in zip(batches.groups, picks):
+            if p is None:
+                continue
+            bed, vd = p
+            nb = acc[vd[bed]]
+            nb /= np.maximum(np.linalg.norm(nb, axis=-1, keepdims=True), 1e-300)
+            if nb.size:
+                turn = max(turn, float(np.degrees(np.arccos(np.clip(np.min(np.sum(nb * g.nor[bed], axis=-1)), -1.0, 1.0)))))
+            g.nor[bed] = nb
+        turn = self.comm.allreduce(turn, op=MPI.MAX)
+        if self.verbose:
+            print("  penalty: one normal a node at the bed (faces' normals turned by up to %.2f degrees)" % turn, flush=True)
+        return turn
+
+    def _gauss_node_normals(self, batches, attrs):
+        """One normal field for the penalty on the faces' Gauss rule (``penalty="consistent"``,
+        ``penalty_normals="node"``): the bed nodes' mean normals, as ``_node_normals`` makes them for the
+        rule at the nodes (the faces' normals weighted as that rule weighs them, summed over the faces and
+        the ranks at a node), made unit vectors, interpolated at every Gauss point of a bed face by the
+        velocity's basis and made unit vectors again; written into ``batches`` (the Gauss rule's) before
+        their kernel is built.
+
+        With the faces' own normals the Gauss points of the faces that meet at a corner ask ``u . n = 0``
+        of four different normals near it, and the corners lock as with the rule at the nodes (20 km:
+        under the Siple Coast's streams the bed slid at 169 m/a at the corners and 325 at the centres).
+        The interpolated field is continuous across the faces.  The friction's tangential part takes the
+        same normal.  Returns the largest angle (degrees) between a face's normal and the field."""
+        nodal = get_boundary_batches(self.mesh, nodal_rule(self.order), attrs, self.comm, space=self.Vv)
+        gf = mfem.ParGridFunction(self.Vv.fes)
+        gf.Assign(0.0)
+        acc = gf.GetDataArray()
+        for g, t in zip(nodal.groups, nodal.tables(self.Vv)):
+            if g.ne == 0:
+                continue
+            loc = np.argmax(t.N, axis=2)                          # the element's node at each point
+            if not np.allclose(np.take_along_axis(t.N, loc[..., None], axis=2), 1.0, atol=1e-10):
+                raise RuntimeError("the nodal rule is not at the elements' nodes")
+            rows = np.arange(g.ne)[:, None]
+            vd = np.stack([t.edofs[rows, k * t.nd + loc] for k in range(3)], axis=-1)   # (ne, nq, 3)
+            bed = g.nor[..., 2] < -0.5
+            wn = g.wdet[..., None] * g.nor
+            for k in range(3):
+                np.add.at(acc, vd[..., k][bed], wn[..., k][bed])
+        tv = gf.ParallelAssemble()                                # the sums over the ranks (P^T)
+        gf.Distribute(tv)
+        unit = np.array(gf.GetDataArray(), copy=True).reshape(3, -1)   # ordered by nodes: the x, y, z blocks
+        nrm = np.sqrt((unit * unit).sum(axis=0))
+        unit = (unit / np.where(nrm > 0.0, nrm, 1.0)).ravel()
+        turn = 0.0
+        for g, t in zip(batches.groups, batches.tables(self.Vv)):
+            if g.ne == 0:
+                continue
+            bed = g.nor[..., 2] < -0.5
+            if not bed.any():
+                continue
+            nq = np.einsum("eqj,ecj->eqc", t.N, unit[t.edofs.reshape(g.ne, 3, t.nd)])
+            nq /= np.maximum(np.linalg.norm(nq, axis=-1, keepdims=True), 1e-300)
+            turn = max(turn, float(np.degrees(np.arccos(np.clip(np.min(np.sum(nq[bed] * g.nor[bed], axis=-1)), -1.0, 1.0)))))
+            g.nor[bed] = nq[bed]
+        turn = self.comm.allreduce(turn, op=MPI.MAX)
+        if self.verbose:
+            print("  penalty: the Gauss rule on the node normals' field (faces' normals turned by up to %.2f degrees)" % turn,
+                  flush=True)
+        return turn
+
+    def soften_grounded(self, pts):
+        """The rate factor of the grounded ice times ``exp(theta)``, ``theta`` linear between the
+        points ``pts`` (``(k, 3)``: x, y in km, theta), the nearest of them outside; on the
+        shelves it is left to the temperature's and their own parameter (``_set_rheology``).
+        Robin's temperature of the columns has no strain heating: the margins of the fast
+        streams stay as stiff as the cold ice beside them, and where the bed carries almost
+        none of the driving stress (the Siple Coast, Pine Island, Thwaites, Recovery: 1 % of it
+        at 2 km) the margins hold the streams to a tenth of the observed speed whatever the
+        friction (tools/calibrate.py, which calibrates ``theta`` there).  Returns theta's least
+        and largest at this mesh's nodes."""
+        from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
+
+        X = self.Vs.coordinates()[:, :2]
+        th = LinearNDInterpolator(pts[:, :2], pts[:, 2])(X)
+        far = ~np.isfinite(th)
+        if far.any():
+            th[far] = NearestNDInterpolator(pts[:, :2], pts[:, 2])(X[far])
+        th[self.floating_points(X)] = 0.0
+        self.B0.array[:] *= np.exp(th)
+        self.Bfield.array[:] *= np.exp(th)
+        lo = self.comm.allreduce(float(th.min()) if th.size else np.inf, op=MPI.MIN)
+        hi = self.comm.allreduce(float(th.max()) if th.size else -np.inf, op=MPI.MAX)
+        return lo, hi
+
+    def grounded_points(self, xy):
+        """Whether each point ``(n, 2)`` (km) touches a cell of grounded ice: inside it, or on
+        its edges (the grounding line's nodes are grounded)."""
+        return touches_grounded(self.columns.grid, xy)
+
+    def floating_points(self, xy):
+        """Whether each point ``(n, 2)`` (km) lies on the shelves alone (no grounded cell touches it)."""
+        return ~self.grounded_points(xy)
+
+    def gl_flux_vector(self, region="all"):
+        """``f`` with ``RHO_ICE f . u`` the ice mass flux (Gt/a) across the grounding line in
+        ``region``, from the grounded ice into the shelves (``make_gl_flux_density``)."""
+        if not hasattr(self, "_gl_vecs"):
+            self._gl_vecs = {}
+        if region not in self._gl_vecs:
+            chi = self.Vs.vector()
+            chi.array[:] = self.grounded_points(self.Vs.coordinates()[:, :2]).astype(float)
+            loc = self._loc(self.Vv.vector(), self.Vs.vector(), self.Vf.vector())
+            loc[B] = self.Vs.local_values(chi, device=True)
+            k = QuadratureKernel(make_gl_flux_density(region), self.spaces, self.batches)
+            self._gl_vecs[region] = assemble_vector(self.Vv, self.batches.groups, k.element_vectors(V, loc), self.ne)
+        return self._gl_vecs[region]
+
+    def qoi_names(self):
+        """The predictions, in each of ``REGIONS``: the flux through the margins facing the ocean
+        (``<region>``; with shelves their calving fronts and the grounded margins that meet the
+        sea), and with shelves the flux across the grounding line into them (``gl_<region>``),
+        the discharge of the grounded ice (``discharge_<region>``: across the grounding line and
+        through the grounded margins that meet the sea, the quantity of Rignot et al. 2019 and
+        Davison et al. 2023) and the calving flux (``calving_<region>``, through the shelves'
+        fronts)."""
+        out = list(REGIONS)
+        if self.has_shelves:
+            out += ["gl_" + r for r in REGIONS] + ["discharge_" + r for r in REGIONS] + ["calving_" + r for r in REGIONS]
+        return out
+
+    def qoi_vector(self, name):
+        if name.startswith("gl_"):
+            return self.gl_flux_vector(name[3:])
+        if name.startswith("calving_"):
+            return self.flux_vector(name[8:], faces=(an.Columns.FRONT,))
+        if name.startswith("discharge_"):
+            r = name[10:]
+            if not hasattr(self, "_discharge_vecs"):
+                self._discharge_vecs = {}
+            if r not in self._discharge_vecs:
+                f = self.gl_flux_vector(r).copy()
+                f.axpy(1.0, self.flux_vector(r, faces=(an.Columns.MARINE,)))
+                self._discharge_vecs[r] = f
+            return self._discharge_vecs[r]
+        return self.flux_vector(name)
+
+    def qoi(self, s, name):
+        """The prediction ``name`` (one of ``qoi_names``), Gt/a."""
+        return RHO_ICE * self.qoi_vector(name).inner(self.velocity(s))
+
     def summary(self):
         return dict(elements=int(self.mesh.GetGlobalNE()), velocity_dofs=int(self.Vv.fes.GlobalTrueVSize()),
                     pressure_dofs=int(self.Vs.fes.GlobalTrueVSize()), parameters=int(self.Vm.fes.GlobalTrueVSize()),
                     refine=self.refine, order=self.order, friction_order=self.friction_order, ranks=self.comm.size,
-                    setup_s=self.t_setup)
+                    setup_s=self.t_setup, shelves=self.has_shelves,
+                    floating_columns=int(self.columns.floating.sum()) * 4 ** self.refine if self.has_shelves else 0)
 
 
 # --------------------------------------------------------- linear solvers

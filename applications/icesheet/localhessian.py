@@ -126,10 +126,21 @@ def lanczos_sqrt(matvec, Z, k=60):
     return out * b0
 
 
-def sparse_from_combs(IJ, HM, color, s, step, reach):
+def wendland(t):
+    """Wendland's C2 function of ``t = r / support``: positive definite in up to three dimensions, zero
+    from ``t = 1`` on.  A matrix of it at any points is positive semi-definite, and so is its entrywise
+    (Schur) product with one that is (the localization of ensemble Kalman filters)."""
+    t = np.asarray(t, dtype=np.float64)
+    return np.where(t < 1.0, (1.0 - t) ** 4 * (1.0 + 4.0 * t), 0.0)
+
+
+def sparse_from_combs(IJ, HM, color, s, step, reach, taper=False):
     """The entries ``H_ij`` with ``|x_i - x_j| < reach``, each read off the response of the
     comb of ``j`` at ``i`` (``reach <= s step / 2``: no other tooth of that comb is as
-    near), symmetrized.
+    near), symmetrized.  With ``taper`` every entry is multiplied by :func:`wendland` of its
+    distance over the reach: a cut-off is no positive definite kernel, and the matrix of a hard
+    one is indefinite where the Hessian's columns are wider than its reach; the tapered matrix
+    is the Hessian's own localization, positive semi-definite but for what the combs read wrong.
 
     The rest of every row is dropped.  Its sum is known (the combs' responses add up to
     ``H 1``), and three ways of keeping it were tried: the tail on the diagonal, the rows
@@ -156,7 +167,8 @@ def sparse_from_combs(IJ, HM, color, s, step, reach):
             j[ok] = idx[a[ok], b[ok]]
             i = np.nonzero(j >= 0)[0]
             j = j[i]
-            rows.append(i.astype(np.int32)); cols.append(j.astype(np.int32)); vals.append(HM[i, color[j]].astype(np.float64))
+            wt = float(wendland(np.sqrt(dx * dx + dy * dy) * step / reach)) if taper else 1.0
+            rows.append(i.astype(np.int32)); cols.append(j.astype(np.int32)); vals.append(wt * HM[i, color[j]].astype(np.float64))
     H = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n))
     H = (0.5 * (H + H.T)).tocsr()
     H.sort_indices()
@@ -337,3 +349,155 @@ class _Solve:
 
     def solve(self, out, rhs):
         out.array[:] = self.post.solve(np.asarray(rhs.array)[:, None])[:, 0]
+
+
+def psf_from_combs(IJ, HM, color, s, step, reach, stride, mass, volume=None, xy=None, fill_edge=None,
+                   ratio_bound=20.0, taper=False):
+    """The point spread function approximation of ``H`` (Alger, Hartland, Petra and Ghattas,
+    SIAM J. Sci. Comput. 2024; ``applications/marmousi/psf.py`` on a lattice): the entries
+    within ``reach`` from the columns of the SAMPLE POINTS alone, the nodes on every
+    ``stride``-th line of the lattice in x and in y, translated to every node and interpolated
+    between the four sample points of the cell of the sample lattice around it (bilinear
+    weights; those of corners that are no node are dropped and the rest scaled to one, and a
+    node with none takes the nearest sample point within two cells), then symmetrized.
+
+    The combs are those of :func:`sparse_from_combs` (``s`` nodes apart, every node in one, the
+    responses ``HM`` and the comb ``color`` of every node); the sample points' columns are in
+    ``(s / stride)^2`` of them, which is what this approximation costs in products.  Columns
+    are compared as KERNELS, ``K(x_i, x_k) = H_ik / (m_i m_k)`` with ``mass`` the lumped mass
+    of the nodes: on an adapted mesh the columns of nodes of leaves of different sizes differ
+    in size for that reason alone.  Where the lattice point at an offset from a sample point is
+    no node (it lies in a coarser leaf), the kernel there is linear between the nodes of the
+    Delaunay triangle of ``xy`` around it, the triangles with an edge longer than
+    ``fill_edge`` being no ice; without ``xy`` it is zero there.  With ``volume``, the kernel's
+    integral at every node (``(H 1) / m``, one product), the kernel taken from a sample point
+    to a node is scaled by the ratio of their volumes (the paper's normalization); a ratio
+    beyond ``ratio_bound`` either way, or a volume that is not positive, is not used.
+
+    Returns the symmetric sparse matrix and a record of what went into it."""
+    n = IJ.shape[0]
+    if s % stride:
+        raise ValueError("combs %d nodes apart do not hold a lattice of sample points %d apart" % (s, stride))
+    if reach > 0.5 * s * step + 1e-9:
+        raise ValueError("a reach of %g km needs combs more than %d nodes apart" % (reach, s))
+    lo = IJ.min(axis=0)
+    span = IJ.max(axis=0) - lo + 1
+    L = IJ - lo
+    idx = -np.ones(tuple(span), dtype=np.int64)
+    idx[L[:, 0], L[:, 1]] = np.arange(n)
+
+    def node_at(a, b):
+        inb = (a >= 0) & (a < span[0]) & (b >= 0) & (b < span[1])
+        out = np.full(a.shape, -1, dtype=np.int64)
+        out[inb] = idx[a[inb], b[inb]]
+        return out, inb
+
+    samp = np.nonzero(((IJ % stride) == 0).all(axis=1))[0]
+    ks = -np.ones(n, dtype=np.int64)
+    ks[samp] = np.arange(samp.size)
+    r = int(np.ceil(reach / step))
+    offs = np.array([(dx, dy) for dx in range(-r, r + 1) for dy in range(-r, r + 1)
+                     if (dx * dx + dy * dy) * step * step < reach * reach * (1.0 - 1e-12)], dtype=np.int64)
+    rec = dict(stride=int(stride), samples=int(samp.size), products=int(np.unique(color[samp]).size),
+               offsets=int(offs.shape[0]))
+
+    # the lattice points that are no node: linear between the nodes of the triangle around them
+    fidx = None
+    if xy is not None:
+        from scipy.spatial import Delaunay
+
+        xy = np.asarray(xy, dtype=np.float64)[:, :2]
+        origin = (xy - IJ * step).mean(axis=0)
+        tri = Delaunay(xy)
+        P = tri.points[tri.simplices]
+        edge = np.max(np.stack([np.linalg.norm(P[:, a] - P[:, b], axis=1) for a, b in ((0, 1), (1, 2), (2, 0))]), axis=0)
+        gi, gj = np.nonzero(idx < 0)
+        pts = np.stack([gi + lo[0], gj + lo[1]], axis=1) * step + origin
+        simp = tri.find_simplex(pts)
+        ok = simp >= 0
+        if fill_edge is not None:
+            ok[ok] = edge[simp[ok]] <= fill_edge
+        gi, gj, simp, pts = gi[ok], gj[ok], simp[ok], pts[ok]
+        Tm = tri.transform[simp]
+        b2 = np.einsum("mij,mj->mi", Tm[:, :2], pts - Tm[:, 2])
+        bary = np.concatenate([b2, 1.0 - b2.sum(axis=1, keepdims=True)], axis=1)
+        fnodes = tri.simplices[simp]
+        fidx = -np.ones(tuple(span), dtype=np.int64)
+        fidx[gi, gj] = np.arange(gi.size)
+        rec["filled_lattice_points"] = int(gi.size)
+        del P, edge, pts, Tm, b2, simp
+
+    # the sample points' kernels at the lattice offsets, one row an offset: W[o, k] = K(x_k + o, x_k)
+    ms, Ls, cs = mass[samp], L[samp], color[samp]
+    W = np.zeros((offs.shape[0], samp.size), dtype=np.float64)
+    for o, (dx, dy) in enumerate(offs):
+        a, b = Ls[:, 0] + dx, Ls[:, 1] + dy
+        i, inb = node_at(a, b)
+        hit = i >= 0
+        W[o, hit] = HM[i[hit], cs[hit]] / (mass[i[hit]] * ms[hit])
+        if fidx is not None:
+            miss = inb & ~hit
+            f = np.full(samp.size, -1, dtype=np.int64)
+            f[miss] = fidx[a[miss], b[miss]]
+            fm = np.nonzero(f >= 0)[0]
+            if fm.size:
+                nodes = fnodes[f[fm]]
+                d2 = ((xy[nodes] - xy[samp[fm]][:, None, :]) ** 2).sum(axis=2)
+                val = HM[nodes, cs[fm][:, None]] / (mass[nodes] * ms[fm][:, None])
+                val = np.where(d2 < reach * reach, val, 0.0)        # beyond the reach: another tooth's
+                W[o, fm] = (bary[f[fm]] * val).sum(axis=1)
+
+    # every node's four sample points and their weights
+    q = IJ // stride
+    fx = (IJ - q * stride) / float(stride)
+    K4 = -np.ones((n, 4), dtype=np.int64)
+    W4 = np.zeros((n, 4))
+    for c, (ea, eb) in enumerate(((0, 0), (1, 0), (0, 1), (1, 1))):
+        node, _ = node_at((q[:, 0] + ea) * stride - lo[0], (q[:, 1] + eb) * stride - lo[1])
+        K4[:, c] = np.where(node >= 0, ks[np.maximum(node, 0)], -1)
+        wx = fx[:, 0] if ea else 1.0 - fx[:, 0]
+        wy = fx[:, 1] if eb else 1.0 - fx[:, 1]
+        W4[:, c] = np.where(K4[:, c] >= 0, wx * wy, 0.0)
+    tot = W4.sum(axis=1)
+    lost = np.nonzero(tot <= 1e-12)[0]
+    if lost.size:
+        best, bestd = np.full(lost.size, -1, dtype=np.int64), np.full(lost.size, np.inf)
+        for ea in range(-2, 4):
+            for eb in range(-2, 4):
+                node, _ = node_at((q[lost, 0] + ea) * stride - lo[0], (q[lost, 1] + eb) * stride - lo[1])
+                d = np.where(node >= 0, ((IJ[np.maximum(node, 0)] - IJ[lost]) ** 2).sum(axis=1), np.inf)
+                better = d < bestd
+                best[better], bestd[better] = node[better], d[better]
+        found = best >= 0
+        K4[lost[found], 0] = ks[best[found]]
+        W4[lost[found], 0] = 1.0
+        tot = W4.sum(axis=1)
+        rec["nearest_sample"] = int(found.sum())
+        rec["no_sample"] = int((~found).sum())
+    W4 = W4 / np.where(tot > 0, tot, 1.0)[:, None]
+    if volume is not None:
+        vs = volume[samp]
+        ratio = np.where(K4 >= 0, volume[:, None] / np.where(vs[np.maximum(K4, 0)] != 0, vs[np.maximum(K4, 0)], np.nan), 1.0)
+        good = np.isfinite(ratio) & (ratio > 1.0 / ratio_bound) & (ratio < ratio_bound) & (volume[:, None] > 0)
+        rec["volume_ratio_used"] = float(good[K4 >= 0].mean())
+        W4 = W4 * np.where(good, ratio, 1.0)
+
+    # the entries: H~_ij = m_i m_j sum_c w_c(j) K_c(x_kc + x_i - x_j)
+    rows, cols, vals = [], [], []
+    for o, (dx, dy) in enumerate(offs):
+        i, _ = node_at(L[:, 0] + dx, L[:, 1] + dy)
+        jj = np.nonzero(i >= 0)[0]
+        i = i[jj]
+        k4 = K4[jj]
+        v = (W4[jj] * np.where(k4 >= 0, W[o][np.maximum(k4, 0)], 0.0)).sum(axis=1)
+        if taper:
+            v = v * float(wendland(np.sqrt(dx * dx + dy * dy) * step / reach))
+        rows.append(i.astype(np.int32))
+        cols.append(jj.astype(np.int32))
+        vals.append(mass[i] * mass[jj] * v)
+    H = sp.csr_matrix((np.concatenate(vals), (np.concatenate(rows), np.concatenate(cols))), shape=(n, n))
+    del rows, cols, vals
+    H = (0.5 * (H + H.T)).tocsr()
+    H.sort_indices()
+    rec["entries_per_row"] = float(H.nnz / n)
+    return H, rec

@@ -54,6 +54,15 @@ FIRST, OVERSAMPLE = 70, 20                  # the low rank's first block and its
 def parse(argv=None):
     p = argparse.ArgumentParser(description=" ".join(__doc__.split("\n\n")[0].split()))
     g = p.add_argument_group("mesh")
+    g.add_argument("--grid", choices=("albmap", "bedmap3"), default="albmap",
+                   help="the geometry: ALBMAP's grounded ice (the paper's data, without shelves), or Bedmap3's grounded "
+                        "ice and floating shelves (antarctica.Bedmap3Grid; the friction acts on the grounded part)")
+    g.add_argument("--cell", type=float, default=None, help="bedmap3: the grid's cell, km (a multiple of 0.5)")
+    g.add_argument("--adapt", type=int, default=0, metavar="L",
+                   help="bedmap3: an adapted mesh (adaptive.AdaptedColumns): leaves of 1 to 2^L cells of --cell, fine at "
+                        "the margins, at the grounding line and in fast ice, coarse in the slow interior; 0: uniform")
+    g.add_argument("--adapt-speeds", default="100,30,10",
+                   help="adapt: the observed speeds (m/a) above which a leaf is at most 1, 2, 4, ... cells wide")
     g.add_argument("--res", type=int, default=8, help="grid cell = 5 km x res (8: 40 km)")
     g.add_argument("--nz", type=int, default=3, help="hexahedra per column")
     g.add_argument("--friction-order", type=int, choices=(1, 2), default=1,
@@ -62,6 +71,11 @@ def parse(argv=None):
     g = p.add_argument_group("data")
     g.add_argument("--data", choices=("synthetic", "observed"), default="synthetic")
     g.add_argument("--noise", type=float, default=0.1, help="noise std as a fraction of the speed")
+    g.add_argument("--noise-floor", type=float, default=0.0,
+                   help="observed: a floor (m/a) under the noise std, added in quadrature.  The paper's epsilon puts it at "
+                        "0.003 m/a, so that ice that does not move fixes the misfit: nearly stagnant nodes then carry most of "
+                        "it, and an inversion with shelves and fine margins slowed the whole sheet to fit them.  The "
+                        "velocity maps' own errors are a few m/a")
     g.add_argument("--obs-spacing", type=float, default=80.0,
                    help="the distance (km) at which observations are independent; the noise is --noise of the speed "
                         "per obs-spacing^2 of surface.  1 is the paper's statement taken literally, and gives "
@@ -72,9 +86,28 @@ def parse(argv=None):
                         "is one independent observation at every node of the grid, with which it does (four times "
                         "the data and twice to four times the eigenvalues above one at every halving of the grid)")
     g.add_argument("--seed", type=int, default=1, help="synthetic: of the noise")
+    g.add_argument("--shelf-rheology", choices=("fixed", "invert"), default="fixed",
+                   help="with shelves: their rate factor is the temperature's (fixed), or the parameter holds the log of "
+                        "their stiffness too, theta (B exp(theta) on them), inverted with the friction from the velocity of "
+                        "the shelves as well (invert; the misfit then takes their data)")
+    g.add_argument("--shelf-data", choices=("none", "all"), default="none",
+                   help="with shelves: the velocity of the grounded ice alone in the misfit (none: what the friction "
+                        "can explain; a shelf's flow is its rheology's, which is not inverted), or of the shelves too")
     g = p.add_argument_group("prior")
-    g.add_argument("--prior-std", type=float, default=1.5, help="synthetic: pointwise std of beta")
-    g.add_argument("--prior-corr", type=float, default=150.0, help="synthetic: correlation length, km")
+    g.add_argument("--prior-std", type=float, default=1.5, help="synthetic, and observed with --prior matern: pointwise std of beta")
+    g.add_argument("--prior-std-shelf", type=float, default=None,
+                   help="--prior matern with --shelf-rheology invert: the pointwise std of theta on the shelves (default "
+                        "--prior-std).  The prior's operator is scaled by --prior-std / this on the shelves' nodes, so "
+                        "its correlation length stays and its std goes from one to the other within about that length "
+                        "of the grounding line.  A shelf's speed goes as exp(-3 theta): a std of 2 is a factor of 400")
+    g.add_argument("--prior-corr", type=float, default=150.0, help="synthetic, and observed with --prior matern: correlation length, km")
+    g.add_argument("--prior", choices=("paper", "matern"), default="paper",
+                   help="observed: the paper's prior (-gamma Laplacian + delta)^-2 with --prior-gamma, --prior-delta, whose "
+                        "pointwise std is about 25 in beta at gamma 10, delta 1e-5; or (matern) one of --prior-std and "
+                        "--prior-corr, centred on the mean over the footprint of the friction of the driving stress (theta "
+                        "0 on the shelves).  The paper's leaves a frozen bed, where the friction is at its cap and the "
+                        "velocity does not see it, with the prior's whole spread in the Laplace posterior: samples there "
+                        "reach beta = -50, and the ice slides off steep ice rises at 2400 km/a")
     g.add_argument("--prior-gamma", type=float, default=10.0, help="observed: the prior is (-gamma Laplacian + delta)^-2")
     g.add_argument("--prior-delta", type=float, default=1e-5)
     g.add_argument("--prior-bc", choices=("robin", "natural"), default="robin",
@@ -92,6 +125,16 @@ def parse(argv=None):
     g.add_argument("--g-ref", type=float, default=None,
                    help="the gradient norm --rtol is relative to (default: the first); for a start from another run's "
                         "MAP point, about that run's first gradient")
+    g.add_argument("--penalty", choices=("consistent", "lumped"), default="consistent",
+                   help="the rule of the penalties on the bed and the land margins: the faces' Gauss rule, or (lumped) "
+                        "the rule at their nodes (see stokes.IceSheet; what the matrix-free solver wants on fine meshes)")
+    g.add_argument("--eps-strain", type=float, default=1e-3,
+                   help="the strain-rate floor of Glen's law (1/a): 1e-3 by default, as scale.py's (1e-5 before "
+                        "2026-11-22; a folder of an earlier run needs --eps-strain 1e-5 to resume)")
+    g.add_argument("--penalty-normals", choices=("face", "node"), default="face",
+                   help="each face's own normal on the bed (the faces of different slopes at a cell's corner lock the "
+                        "ice there) or one a node, the mean of its faces' (stokes.IceSheet._node_normals; with the "
+                        "consistent penalty that field interpolated at the Gauss points, _gauss_node_normals)")
     g.add_argument("--friction-cap", type=float, default=None,
                    help="the largest friction (MPa a/km), approached smoothly; 0 for none (see stokes.friction).  "
                         "Default: 1e6 for the observed problem, whose prior does not hold beta where the bed is frozen")
@@ -132,6 +175,10 @@ def parse(argv=None):
     g.add_argument("--forward-rtol", type=float, default=1e-8,
                    help="the fall of the residual that ends a forward solve (with --solver columns a tighter one, and a "
                         "tighter --krylov-rtol, take the gradient's accuracy further)")
+    g.add_argument("--jacobian", choices=("hypre", "galerkin", "auto"), default="hypre",
+                   help="cudss: how the Jacobian is made; hypre: each block's triple product and hypre's gluing; "
+                        "galerkin: the same matrix through maps made once (fastjac.py; one rank), several times "
+                        "faster on an adapted mesh; auto: galerkin where it can be")
     g.add_argument("--factors", choices=("double", "single"), default="double",
                    help="cudss: the precision of the factors; single halves their memory, and the solutions are "
                         "refined against the double-precision matrix either way")
@@ -139,6 +186,12 @@ def parse(argv=None):
     g.add_argument("--time-limit", type=float, default=0.0, help="seconds after which a stage stops where it can resume")
     g.add_argument("--out", required=True)
     a = p.parse_args(argv)
+    if a.grid == "bedmap3":
+        if a.cell is None or abs(2 * a.cell - round(2 * a.cell)) > 1e-9 or a.cell < 0.5:
+            p.error("--grid bedmap3 needs --cell, a multiple of 0.5 km")
+    if a.adapt and (a.grid != "bedmap3" or a.solver == "columns"):
+        p.error("--adapt goes with --grid bedmap3 and a solver of the assembled matrix (the matrix-free one takes "
+                "conforming columns only)")
     for k, v in DEFAULTS.items():
         if getattr(a, k) is None:
             setattr(a, k, v[a.data == "observed"])
@@ -160,6 +213,15 @@ def parse(argv=None):
     return a
 
 
+def grid_of(a, comm=None):
+    """The model grid of the options: ALBMAP's of ``--res``, or Bedmap3's of ``--cell``."""
+    import antarctica as an
+
+    if getattr(a, "grid", "albmap") == "bedmap3":
+        return an.load_grid("bedmap3", int(round(2 * a.cell)), comm=comm)
+    return an.ModelGrid.load(a.res)
+
+
 class Run:
     def __init__(self, a):
         import hippymfem as hm  # noqa: F401  (before mpi4py: it sets up the devices)
@@ -172,8 +234,14 @@ class Run:
         self.t0 = time.time()
         os.makedirs(a.out, exist_ok=True) if self.rank0 else None
         self.comm.Barrier()
-        self.grid = an.ModelGrid.load(a.res)
-        self.cols = an.Columns(self.grid, a.nz)
+        self.grid = grid_of(a, self.comm)
+        if getattr(a, "adapt", 0):
+            import adaptive
+            self.cols = adaptive.AdaptedColumns(self.grid, a.nz, levels=a.adapt,
+                                                speeds=[float(v) for v in a.adapt_speeds.split(",")],
+                                                folder=os.path.join(a.out, "mesh"))
+        else:
+            self.cols = an.Columns(self.grid, a.nz)
         if a.solver == "cudss":
             import gpu_direct
             solver = gpu_direct.CuDSSDirect(self.comm, precision=a.factors)
@@ -182,14 +250,21 @@ class Run:
         else:
             solver = st.ScipyDirect(self.comm)
         self.pb = st.IceSheet(self.cols, self.comm, solver=solver, verbose=False, friction_cap=a.friction_cap,
-                              friction_order=a.friction_order, partition="columns" if a.solver == "columns" else "metis")
+                              friction_order=a.friction_order, partition="columns" if a.solver == "columns" else "metis",
+                              shelf_rheology=getattr(a, "shelf_rheology", "fixed") == "invert",
+                              penalty=getattr(a, "penalty", "consistent"),
+                              penalty_normals=getattr(a, "penalty_normals", "face"),
+                              eps_strain=getattr(a, "eps_strain", 1e-5))
         if a.solver == "columns":
             import matrixfree
             self.pb.solver = matrixfree.ColumnStokes(self.pb, rtol=a.krylov_rtol, forcing=True, restart=80,
                                                      coarse="direct" if self.comm.size == 1 and st.have_cudss() else "ilu")
         self.pb.forward_rtol = a.forward_rtol
+        self.pb.jacobian_route = getattr(a, "jacobian", "hypre")
         self.fhalf = a.friction_order == 2                # the friction has dofs half way between the grid's nodes
         self.sizes = dict(self.pb.summary(), grid=self.grid.summary())
+        if hasattr(self.cols, "summary"):
+            self.sizes["adapted"] = self.cols.summary()
         self.dump("sizes.json", self.sizes)
         self.say("icesheet: %s" % json.dumps({k: v for k, v in self.sizes.items() if k != "grid"}))
 
@@ -209,8 +284,12 @@ class Run:
         return os.path.join(self.a.out, name)
 
     def _tmp(self, name):
-        # a name of this process's own: runs that share a folder (--qoi-share) write the same files
-        return self.path("%s.%s.%d.tmp" % (name, socket.gethostname(), os.getpid()))
+        # a name of this process's own: runs that share a folder (--qoi-share) write the same files, and two jobs on
+        # one node can have the same process id (each its own namespace), so a random token is in it too
+        if not hasattr(self, "_uniq"):
+            import uuid
+            self._uniq = "%s.%d.%s" % (socket.gethostname(), os.getpid(), uuid.uuid4().hex[:8])
+        return self.path("%s.%s.tmp" % (name, self._uniq))
 
     def dump(self, name, obj):
         """Written whole: a run killed while it writes leaves the file as it was."""
@@ -304,8 +383,8 @@ def data_synthetic(R):
     out = dict(targets=targets, clean=R.comm.bcast(clean), mtrue_mean=np.array(mtrue.sum() / mtrue.global_size))
     truth = R.comm.bcast(np.load(R.path("truth.npy")) if R.rank0 else None)
     out.update(mtrue_xy=truth[:, :2], mtrue=truth[:, 2])
-    for r in st.REGIONS:
-        out["flux_true_" + r] = np.array(pb.mass_flux(x[STATE], r))
+    for r in pb.qoi_names():
+        out["flux_true_" + r] = np.array(pb.qoi(x[STATE], r))
     speed = np.hypot(out["clean"][:, 0], out["clean"][:, 1])
     sigma = a.noise * np.sqrt(speed ** 2 + (EPS_OBS["synthetic"] / 1e3) ** 2)
     out.update(d=out["clean"] + sigma[:, None] * np.random.default_rng(a.seed).standard_normal(out["clean"].shape),
@@ -347,8 +426,8 @@ def _synthetic_field(R):
     R.save_footprint("truth.npy", mtrue)
     truth = R.comm.bcast(np.load(R.path("truth.npy")) if R.rank0 else None)
     out.update(clean=clean, mtrue_mean=np.array(mtrue.sum() / mtrue.global_size), mtrue_xy=truth[:, :2], mtrue=truth[:, 2])
-    for r in st.REGIONS:
-        out["flux_true_" + r] = np.array(pb.mass_flux(x[STATE], r))
+    for r in pb.qoi_names():
+        out["flux_true_" + r] = np.array(pb.qoi(x[STATE], r))
     speed = np.hypot(clean[:, 0], clean[:, 1])
     sigma = a.noise * np.sqrt(speed ** 2 + (EPS_OBS["synthetic"] / 1e3) ** 2)
     node = a.obs_spacing * sigma / np.sqrt(out["area"])           # the noise of one node
@@ -388,6 +467,9 @@ def _surface_nodes(R):
         d[use] += wgt[use, None] * np.where(g.node_used[jj, ii][:, None], g.uobs[jj, ii], np.nan)[use]
         filled[use] |= g.ufill[jj, ii][use]
     keep = np.isfinite(d).all(axis=1)
+    if pb.has_shelves and getattr(R.a, "shelf_data", "none") == "none" and not pb.shelf_rheology:
+        # the grounded ice's surface alone (the grounding line's nodes with it)
+        keep &= pb.grounded_points(xyz[:, :2])
     return dict(targets=xyz[keep], area=area[keep], d_observed=d[keep], filled=filled[keep])
 
 
@@ -414,7 +496,8 @@ def data_observed(R):
     out = _surface_nodes(R)
     if R.rank0:
         d = out.pop("d_observed")
-        out.update(d=d, sigma=a.noise * np.sqrt(d[:, 0] ** 2 + d[:, 1] ** 2 + (EPS_OBS["observed"] / 1e3) ** 2))
+        sigma = a.noise * np.sqrt(d[:, 0] ** 2 + d[:, 1] ** 2 + (EPS_OBS["observed"] / 1e3) ** 2)
+        out.update(d=d, sigma=np.sqrt(sigma ** 2 + (getattr(a, "noise_floor", 0.0) / 1e3) ** 2))
         np.savez(R.path("data.npz"), **out)
     out = R.comm.bcast(out)
     speed = np.hypot(out["d"][:, 0], out["d"][:, 1])
@@ -433,16 +516,57 @@ def make_model(R, z):
     a, pb = R.a, R.pb
     # the misfit by the data (a field with areas: the integral), the prior by the problem
     mis = _integral_misfit(R, z) if "area" in z else st.SurfaceVelocityMisfit(pb, z["targets"], z["d"], z["sigma"])
-    if a.data == "observed":
+    if a.data == "observed" and getattr(a, "prior", "paper") == "paper":
         gamma, delta, mean = a.prior_gamma, a.prior_delta, 0.0
+    elif a.data == "observed":
+        from mpi4py import MPI
+
+        gamma, delta = hm.BiLaplacianComputeCoefficients(a.prior_std ** 2, a.prior_corr, 2)
+        # centred on the mean friction of the driving stress over the grounded footprint
+        lf = R.node_values(log_friction(R.grid))
+        grounded = ~pb.floating_points(pb.Vm.coordinates()[:, :2]) if pb.shelf_rheology else np.ones(lf.size, bool)
+        ok = grounded & np.isfinite(lf)
+        mean = R.comm.allreduce(float(lf[ok].sum()), op=MPI.SUM) / max(R.comm.allreduce(int(ok.sum()), op=MPI.SUM), 1)
     else:
         gamma, delta = hm.BiLaplacianComputeCoefficients(a.prior_std ** 2, a.prior_corr, 2)
         mean = float(z["mtrue_mean"])
     m0 = pb.Vm.vector()
     m0.array[:] = mean
-    prior = hm.BiLaplacianPrior(pb.Vm, gamma, delta, mean=m0, robin_bc=a.prior_bc == "robin")
-    R.prior = dict(gamma=float(gamma), delta=float(delta), mean=mean, bc=a.prior_bc)
+    if pb.shelf_rheology:
+        m0.array[pb.floating_points(pb.Vm.coordinates()[:, :2])] = 0.0      # the shelves' stiffness: the temperature's
+    shelf_std = getattr(a, "prior_std_shelf", None)
+    if shelf_std is not None and a.data == "observed" and getattr(a, "prior", "paper") == "matern" and pb.shelf_rheology:
+        prior = _scaled_matern(pb, gamma, delta, m0, a.prior_bc == "robin",
+                               np.where(pb.floating_points(pb.Vm.coordinates()[:, :2]), a.prior_std / shelf_std, 1.0))
+    else:
+        prior = hm.BiLaplacianPrior(pb.Vm, gamma, delta, mean=m0, robin_bc=a.prior_bc == "robin")
+    R.prior = dict(gamma=float(gamma), delta=float(delta), mean=mean, bc=a.prior_bc, std_shelf=shelf_std)
     return hm.Model(pb, prior, mis), prior
+
+
+def _scaled_matern(pb, gamma, delta, mean, robin, c):
+    """The Matern prior of ``gamma`` and ``delta`` with its operator scaled by the field ``c``
+    (a P1 field on the parameter's space, true dofs): ``A = -div(c gamma grad) + c delta``
+    (and the Robin term ``c sqrt(gamma delta) / 1.42``), whose covariance is about
+    ``c^-1 C c^-1``: the pointwise std divided by ``c`` where ``c`` is constant over the
+    correlation length, the length itself the same."""
+    import mfem.par as mfem
+    import hippymfem as hm
+
+    v = pb.Vm.vector()
+    v.array[:] = c
+    gf = pb.Vm.to_gridfunction(v)
+    cc = mfem.GridFunctionCoefficient(gf)
+    cg, cd = mfem.ProductCoefficient(float(gamma), cc), mfem.ProductCoefficient(float(delta), cc)
+    bdr, keep = [], [gf, cc, cg, cd]
+    if robin:
+        cr = mfem.ProductCoefficient(float(np.sqrt(gamma * delta) / 1.42), cc)
+        keep.append(cr)
+        bdr.append(mfem.MassIntegrator(cr))
+    prior = hm.SqrtPrecisionPDE_Prior(pb.Vm, [mfem.DiffusionIntegrator(cg), mfem.MassIntegrator(cd)], bdr, mean=mean)
+    prior.keep(*keep)
+    prior.gamma, prior.delta, prior.robin_bc = float(gamma), float(delta), robin
+    return prior
 
 
 def stage_verify(R, model, prior):
@@ -504,23 +628,21 @@ def initial_guess(R, model, prior, z):
     """Where Gauss-Newton starts (``--init``)."""
     from mpi4py import MPI
     from hippymfem.modeling.variables import PARAMETER, STATE
+    import stokes as st
 
     a, pb, g = R.a, R.pb, R.grid
     m0 = prior.mean.copy()
     if a.init == "mean":
         return m0
     if a.init.startswith("from:"):
-        # another run's MAP point: linear between its nodes, the nearest of them outside
-        from scipy.interpolate import LinearNDInterpolator, NearestNDInterpolator
-        src = np.load(os.path.join(a.init[5:], "map.npy"))
-        xy = pb.Vm.coordinates()[:, :2]
-        v = LinearNDInterpolator(src[:, :2], src[:, 2])(xy)
-        far = ~np.isfinite(v)
-        v[far] = NearestNDInterpolator(src[:, :2], src[:, 2])(xy[far])
-        m0.array[:] = v
-        R.say("map: starting from the MAP point of %s (%d nodes)" % (a.init[5:], len(src)))
+        # another run's MAP point: its friction, and the shelves' stiffness of a run that inverted it (else the
+        # temperature's, theta = 0), each from its own kind of node (stokes.parameter_from_run)
+        m0.array[:] = st.parameter_from_run(a.init[5:], pb, pb.Vm.coordinates()[:, :2], R.comm)
+        R.say("map: starting from the MAP point of %s" % a.init[5:])
         return m0
     m0.array[:] = R.node_values(log_friction(g))
+    shelf = pb.floating_points(pb.Vm.coordinates()[:, :2]) if pb.shelf_rheology else np.zeros(m0.local_size, bool)
+    m0.array[shelf] = 0.0                                          # the shelves' stiffness: the temperature's
     if not a.init.startswith("fit:"):
         return m0
     # beta += log(modelled speed / observed speed) at the footprint nodes that have a datum
@@ -552,7 +674,8 @@ def initial_guess(R, model, prior, z):
             best, best_cost = m0.copy(), c[0]
         if worse == 2:
             break
-        m0.array[:] = np.clip(m0.array + step, lo, hi)
+        # on the shelves the stiffness: their speed goes as exp(-n theta)
+        m0.array[:] = np.where(shelf, np.clip(m0.array + step / st.GLEN, -3.0, 3.0), np.clip(m0.array + step, lo, hi))
     return best
 
 
@@ -727,10 +850,23 @@ def stage_map(R, model, prior, z):
                                        misfit=c[2], seconds=last["seconds"] + time.time() - t0, **pb.counters))
         hist.setdefault("g0", float(solver.initial_grad_norm))
         R.save_footprint("map.npy", x[PARAMETER])
+        # every iterate and the model's surface velocity at it (the inversion's history, for figures)
+        if R.rank0:
+            os.makedirs(R.path("iterates"), exist_ok=True)
+        R.comm.Barrier()
+        R.save_footprint(os.path.join("iterates", "map_%03d.npy" % (n_base + it)), x[PARAMETER])
+        pred = model.misfit.prediction(x[STATE])
+        if R.rank0:
+            np.save(R.path(os.path.join("iterates", "velocity_%03d.npy" % (n_base + it))), pred)
         R.dump("map.json", hist)
         if R.late():
             raise TimeoutError
     solver.callback = callback
+    if n_base == 0:
+        if R.rank0:
+            os.makedirs(R.path("iterates"), exist_ok=True)
+        R.comm.Barrier()
+        R.save_footprint(os.path.join("iterates", "map_000.npy"), m0)        # where Gauss-Newton starts
     try:
         x = solver.solve([None, m0, None])
     except TimeoutError:
@@ -940,6 +1076,14 @@ def stage_post(R, model, prior, x, d, U):
     a, pb = R.a, R.pb
     t0 = time.time()
     post = hm.GaussianLRPosterior(prior, d, U, mean=x[PARAMETER])
+    # done before with the same eigenpairs and draws (a run taken up again for its predictions): its record stands
+    want = dict(k=int(len(d)), var_samples=int(a.var_samples), nsamples=int(a.nsamples))
+    files = ["var_prior.npy", "var_post.npy"] + ["sample_%s_%d.npy" % (w, i) for i in range(a.nsamples) for w in ("prior", "post")]
+    if os.path.exists(R.path("post.json")) and all(os.path.exists(R.path(f)) for f in files):
+        rec = json.load(open(R.path("post.json")))
+        if all(rec.get(k) == v for k, v in want.items()):
+            R.say("post: read (std of beta %.3f -> %.3f)" % (rec["std_prior"], rec["std_post"]))
+            return post, rec
     # the variances as mean squares of samples.  (The library's estimator, the prior's
     # variance from samples minus the exact low-rank correction, is noisy where the data
     # shrink the variance most.)
@@ -961,7 +1105,8 @@ def stage_post(R, model, prior, x, d, U):
         R.save_footprint("sample_prior_%d.npy" % i, sp)
         R.save_footprint("sample_post_%d.npy" % i, so)
     rec = dict(seconds=time.time() - t0, std_prior=float(np.sqrt(var[0].sum() / var[0].global_size)),
-               std_post=float(np.sqrt(var[1].sum() / var[1].global_size)))
+               std_post=float(np.sqrt(var[1].sum() / var[1].global_size)), **want)
+    R.dump("post.json", rec)
     R.say("post: std of beta %.3f -> %.3f (rms over the nodes), %.1f s" % (rec["std_prior"], rec["std_post"], rec["seconds"]))
     return post, rec
 
@@ -977,20 +1122,24 @@ def stage_qoi(R, model, prior, x, post, z):
     # the adjoint of Q: J^T v = -dQ/du, then g = C^T v; every region reuses the
     # factorization of the Jacobian at the MAP point
     adj = {}
-    for r in st.REGIONS:
+    names = pb.qoi_names()
+    for r in names:
         rhs = pb.generate_state()
-        rhs.array[:pb.nv] = -st.RHO_ICE * pb.flux_vector(r).array
+        rhs.array[:pb.nv] = -st.RHO_ICE * pb.qoi_vector(r).array
         adj[r] = pb.generate_state()
         pb.solveAdj(adj[r], x, rhs)
     pb.setLinearizationPoint(x, True)
     rec = dict(regions={})
-    for r in st.REGIONS:
+    for r in names:
         g, Hg, Hp = pb.Vm.vector(), pb.Vm.vector(), pb.Vm.vector()
         pb.apply_ij(PARAMETER, ADJOINT, adj[r], g)
-        post.Hlr.solve(Hg, g)
+        if hasattr(post, "Hlr"):
+            post.Hlr.solve(Hg, g)
+        else:
+            Hg.array[:] = post.solve(np.asarray(g.array)[:, None])[:, 0]        # the sparse Hessian's posterior
         prior.Rsolver.solve(Hp, g)
         var = max(g.inner(Hg), 0.0)
-        rec["regions"][r] = dict(flux_map=pb.mass_flux(x[STATE], r), flux_std_post=float(np.sqrt(var)),
+        rec["regions"][r] = dict(flux_map=pb.qoi(x[STATE], r), flux_std_post=float(np.sqrt(var)),
                                  flux_std_prior=float(np.sqrt(max(g.inner(Hp), 0.0))))
         if "flux_true_" + r in z:
             rec["regions"][r]["flux_true"] = float(z["flux_true_" + r])
@@ -1003,11 +1152,12 @@ def stage_qoi(R, model, prior, x, post, z):
     rec["seconds"] = time.time() - t0
     if R.a.qoi_samples:
         rec["sampled"] = sample_predictions(R, prior, x, post)
-    for r in st.REGIONS:
+    for r in names:
         q = rec["regions"][r]
         smp = rec.get("sampled", {}).get(r)
-        R.say("qoi: mass flux into the ocean, %-6s %8.2f Gt/a, linearized std %.2f Gt/a (prior %.2f Gt/a)%s%s"
-              % (r, q["flux_map"], q["flux_std_post"], q["flux_std_prior"],
+        R.say("qoi: %s %-6s %8.2f Gt/a, linearized std %.2f Gt/a (prior %.2f Gt/a)%s%s"
+              % ("discharge across the grounding line," if r.startswith("gl_") else "mass flux into the ocean,",
+                 r[3:] if r.startswith("gl_") else r, q["flux_map"], q["flux_std_post"], q["flux_std_prior"],
                  ", truth %.2f" % q["flux_true"] if "flux_true" in q else "",
                  "; over %d samples %.2f +- %.2f (std %.2f)" % (rec["sampled"]["n"], smp["mean"], smp["stderr"], smp["std"])
                  if smp else ""))
@@ -1022,10 +1172,10 @@ def sample_predictions(R, prior, x, post):
     them in a file of its own (``qoi_samples.KofN.json``); the samples of every file in
     the folder count as done, and all of them go into the statistics."""
     import hippymfem as hm
-    import stokes as st
-    from hippymfem.modeling.variables import STATE
+    from hippymfem.modeling.variables import PARAMETER, STATE
 
     pb, a = R.pb, R.a
+    names = pb.qoi_names()
     k, n = a.qoi_share
     name = "qoi_samples.json" if n == 1 else "qoi_samples.%dof%d.json" % (k, n)
 
@@ -1044,8 +1194,12 @@ def sample_predictions(R, prior, x, post):
     sp, so = pb.Vm.vector(), pb.Vm.vector()
     t_last = None
     for i in range(a.qoi_samples):
-        prior.sample_noise(1.0, noise)                       # the stream, whether or not done
-        post.sample(noise, sp, so, add_mean=True)
+        if hasattr(post, "draw"):
+            # the sparse Hessian's posterior draws its own (one at a time, the same stream on every run)
+            so.array[:] = post.draw(1)[1][:, 0] + x[PARAMETER].array
+        else:
+            prior.sample_noise(1.0, noise)                   # the stream, whether or not done
+            post.sample(noise, sp, so, add_mean=True)
         if i % n != k or i in everyones():
             continue
         if R.late(ahead=1.5 * t_last if t_last else 0.0):
@@ -1062,16 +1216,16 @@ def sample_predictions(R, prior, x, post):
             R.dump(name, done)
             continue
         done.append(dict(sample=i, newton=pb.last_forward["newton"], seconds=time.time() - t0,
-                         **{r: pb.mass_flux(xs[STATE], r) for r in st.REGIONS}))
+                         **{r: pb.qoi(xs[STATE], r) for r in names}))
         t_last = time.time() - t0
         R.dump(name, done)
-        R.say("qoi: sample %d: %s (%d Newton steps, %.0f s)" % (i, ", ".join("%s %.1f" % (r, done[-1][r]) for r in st.REGIONS),
+        R.say("qoi: sample %d: %s (%d Newton steps, %.0f s)" % (i, ", ".join("%s %.1f" % (r, done[-1][r]) for r in names),
                                                                done[-1]["newton"], t_last))
     pb.start_from(x)
     done = [d for _, d in sorted(everyones().items()) if "failed" not in d]
     out = dict(n=len(done))
-    for r in st.REGIONS:
-        v = np.array([d[r] for d in done])
+    for r in names:
+        v = np.array([d[r] for d in done if r in d])
         if len(v) > 1:
             out[r] = dict(mean=float(v.mean()), std=float(v.std(ddof=1)), stderr=float(v.std(ddof=1) / np.sqrt(len(v))))
     return out
@@ -1079,7 +1233,7 @@ def sample_predictions(R, prior, x, post):
 
 #: options that say how a run proceeds, not what problem it solves: the others must be the
 #: same when a folder is taken up again
-RUN_ONLY = ("out", "stages", "time_limit", "solver", "factors", "init", "max_newton", "cg_max", "rtol", "g_ref", "block",
+RUN_ONLY = ("out", "stages", "time_limit", "solver", "factors", "jacobian", "init", "max_newton", "cg_max", "rtol", "g_ref", "block",
             "max_cols", "var_samples", "nsamples", "qoi_samples", "qoi_share", "hessian", "reach", "local_solver",
             "krylov_rtol", "map_solver", "local_from", "local_share", "draws", "forward_rtol")
 

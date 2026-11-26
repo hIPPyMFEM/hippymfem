@@ -1,0 +1,24 @@
+rough.py toy, 2026-11-25 (FGMRES iterations to 1e-8; 4 fine layers; Lx 32 H; "-" = not reached in 150-200)
+Methods: current = ColumnStokes alone; smooth = BS(2) + collapsed + BS(2), no 3D coarse level;
+exact/galerkin = two-level, coarse solved exactly (rediscretized / R K P); prec = coarse = its current preconditioner
+once (production, level_its 0); fgK = K FGMRES steps with it; mg3p/mg4p = 3/4 levels, current preconditioner once on
+the coarsest only.
+
+1. Rough bed does NOT cause a stall (rough_run.py, beta 1, range rhs, h/H 1/2, 1/4, 1/8):
+   rand0.2 (RMS slope 0.2, max 0.6): exact 7/8/10, galerkin 7/8/9, prec 8/13/29, current 26/65/-
+   zig0.05 (coarse-invisible zigzag):  exact 7/7/8,  galerkin 6/6/8,  prec 7/8/10,  current 16/28/48
+   (flat: exact 5/4, prec 6/7).  The rediscretized coarse operator does as well as Galerkin on rough beds.
+2. The weak link is the coarse solve (rough_coarse.py / rough_fix.py, flat bed, random rhs, h/H 1/4, 1/8, 1/16):
+   beta 1:   exact 8/9/15  prec 14/30/-   fg4 8/18/152  fg10 8/10/31  mg3p 8/13/78  mg4p 8/9/25
+   beta 1e3: exact 8/10/17 prec 18/34/73  fg4 9/17/40   fg10 8/10/23  mg3p 10/18/33 mg4p 8/10/19
+   rand0.2, beta 1: prec 14/31/-  mg3p 8/13/56  mg4p 8/10/24
+3. Why: the coarse level's current preconditioner applied once GROWS the coarse residual on slippery beds
+   (|r_c - K_c M_c r_c| / |r_c|, median over the cycles): beta 1: 0.83, 1.73, 11.8 at h/H 1/4, 1/8, 1/16;
+   beta 1e3: 0.42, 0.50, 0.58.  Scaling the correction to minimise the coarse residual (fg1) does not help
+   (h/H 1/8: 42 against 30): the direction is wrong, not only the size.
+4. The slow residual at h/H 1/8 (12 its) is the production signature: vertical velocity, 48 % at the bed level,
+   odd (mid-element) levels 3, 5, 7 larger than 2, 4, 6; the same with and without the coarse level.
+5. h/H 1/16 (beyond production's 1 km, about 1/6 to 1/8) breaks the 3-column patches themselves (smooth alone
+   and prec stay at 0.99 for 60 its); only an accurate coarse level (exact, mg4p) rescues it.
+Rule from the toy: use the current preconditioner only on a level whose node spacing is about H/2 or coarser;
+put V-cycle levels (smoother + collapsed space) on everything finer.

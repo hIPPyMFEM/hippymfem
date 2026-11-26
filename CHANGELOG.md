@@ -2,7 +2,294 @@
 
 ## Unreleased
 
+### Fixed
+
+- **A low rank past 16 400 columns resumes.**  `lowrank.GrowingLowRank` read back its
+  projected matrix `T` on the first rank and sent it to the others as one pickled message,
+  which MPI refuses past 2 GB (`MPI_ERR_ARG`), even on one rank: the 5 km Laplace
+  approximation (17 570 columns, `T` of 2.5 GB) could not be taken up again, and the two jobs
+  of its chain that were to sample its predictions stopped in their first minutes.  `T` goes
+  as a buffer, and not at all on one rank; and the basis is stacked once, not block after
+  block (35 copies of 20 GB).  `run.py`'s stage `post` keeps its record (`post.json`) and, taken
+  up again with the same eigenpairs and draws, reads it instead of drawing its thousand samples
+  again (48 minutes at 5 km).
+
+- **`parvector.allreduce` with a logical operation** (`MPI.LAND`, `MPI.LOR`, `MPI.LXOR`)
+  sent every rank's flag as a double, and the standard defines those operations on
+  integers only: Open MPI 5.0.8 refused them (`MPI_ERR_OP`), and the ice sheet's matrix-free
+  solver stopped at its first line on any number of ranks.  The flag now goes as an
+  integer.
+- **The ice sheet's margins facing the ocean.**  A cell that was not ice had no
+  ice-weighted bed, and the rule that tells a margin facing the ocean from one on land
+  took that empty mean as 0 m: every nunatak beside a bed below sea level had sea water
+  against its rock.  On the 5 km grid 150 of 11 974 such sides faced no sea at all (91 of
+  them holes in the sheet, the Prince Charles Mountains among them), the ice beside them
+  ran at up to 117 km/a (202 km/a on the mesh refined once), and 18 % of the flux "into the
+  ocean" at the synthetic friction went through them.  The rule takes the bed of the cell
+  across from ALBMAP and asks for water in it.  Grids cached before the fix say so when
+  they are read (`GRID_VERSION`).
+
+- **A failure of the ice sheet's `scale.py` on several ranks ends the run.**  It called
+  `MPI_Abort`, and under Slurm's PMIx (PACE Nexus, Open MPI 5.0.8) `srun` then waited with
+  no task left, and once Slurm's step daemon could not be stopped either: a 64-GPU job and
+  a 4-GPU one held their nodes until they were cancelled.  A failing rank now exits with an error and the launcher ends
+  the others (`srun --kill-on-bad-exit`, which `mpirun` does by default);
+  `ICESHEET_ABORT=abort` restores the call.
+- **A grid past 2 GB reaches every rank.**  On several ranks the ice sheet's grid is read
+  on the first and was sent to the others as one pickled dictionary, which MPI refuses past
+  2^31 bytes: the Bedmap3 grid of 1 km cells (5.2 GB) stopped every run on it with
+  `MPI_ERR_ARG`.  The arrays now go one at a time, in messages of at most 1 GiB, each into
+  a buffer of its own shape (on two ranks every field equals the first rank's own read).
+
+- **The ice sheet's matrix-free solver on fine meshes with the shelves** (it stalled at 2 km on
+  64 ranks: 4 Newton steps in two hours, FGMRES at its cap of 300 iterations three times).
+  - The sweep of the solves on the columns is damped by what their largest eigenvalue on the
+    velocity block allows (`ColumnStokes.damping_now`, ten steps of Lanczos in the energy inner
+    product at every linearization point; the power method's three steps underestimated it).  With the fixed 0.6 a mode past 3.33 grew, and the two-level method
+    then had negative eigenvalues: 3.8 to 4.9 at 2 km with the consistent penalty.
+  - Newton's forcing (`IceSheet._newton`) asks no more of a linear solve than half of what is
+    left to its stage's tolerance, and no more than ten times what it asked of the step
+    before.  The first step of a nearly linear stage, or of a start interpolated to a refined
+    mesh, takes the residual down by 100 to 3000, and the rule then asked 9e-5 and 1.1e-5 of
+    the second: 300 Krylov iterations each, for steps that needed 0.05 and 1e-3.
+  - Ice that rock holds on three sides or on two opposite ones, and cells that touch the rest
+    at a corner only, are left out of the Bedmap3 grids (`antarctica._clear_pockets`,
+    `BEDMAP3_GRID_VERSION` 4: 49 cells at 10 km, 3104 at 2 km, 9957 at 1 km).  Next to nothing
+    holds the pressure in them: 87 % of the pressure's residual of a stalled solve was on six
+    such nodes, and the last negative eigenvalue's vector on a strip one cell wide.  A grid
+    cached by the rules before says so when it is read.
+  - The matrices of the collapsed problem in the frame of the bed are freed (`RAP` and
+    `ParAdd` of PyMFEM leave their results to nobody; `take_ownership`): 0.7 GB a rank leaked
+    at every linearization point at 2 km, and a node ran out of memory after eleven.
+
+### Added
+
+- **The matrix-free solver can keep its preconditioner across Newton steps**
+  (`scale.py --setup-every K`, `matrixfree.ColumnStokes(setup_every=K)`; 1, a set-up at every
+  step, stays the default).  The lines' blocks, the collapsed problem's multigrid and the Schur
+  patches are kept for up to `K` Newton steps of a stage while the velocity has moved by at most
+  2 % (l2) since the set-up and the last solve fell at least half as fast per iteration as the
+  first after it; the Jacobian is always the current one.  A solve with a kept preconditioner
+  stops at twice the first solve's iterations and ten more, and then the preconditioner is made
+  anew and the solve goes on from where it stopped.  At 10 km from rest, `K = 4` kept 4 of 14
+  set-ups with the same Krylov iterations: 380 s against 424.  (A rule on the residual's fall
+  alone kept preconditioners where the velocity still moved by tens of percent: 887 s.)  At 1 km
+  (the inversion-based model from the interpolated 2 km start) it did not pay: the preconditioners
+  kept at Newton steps 4 to 6 (velocity moved by 0.6 to 1.7 %) reached only 0.3 to 0.9 of the
+  residual in about 100 iterations and were made anew; seven steps took 2237 s against 1457.
+  The global drift misses local changes of viscosity in thin, fast floating ice: leave it off.
+- **One normal a node for the faces' Gauss rule** (`stokes.IceSheet(penalty="consistent",
+  penalty_normals="node")`, `--penalty-normals node` with `--penalty consistent`): the bed
+  nodes' mean normals interpolated at the Gauss points by the velocity's basis, a field
+  continuous across the faces.  At 20 km the bed under Whillans Ice Stream slides at 2048 m/a at
+  the cells' corners and 1864 at their centres (226 and 666 with the faces' own normals).
+- **`scale.py --measure --probe range`**: the counted solve's right-hand side `J x*` for
+  `x* = 0.1 u`, in the operator's range with a known solution; the error is reported with the
+  residual.
+- **Tools** (`~/hippymfem_nexus/tools`, outside the repository): `qoi_ifp_check.py` (a Laplace
+  approximation's predictions through the nonlinear model along each one's posterior direction),
+  `state_diff.py` (two saved solutions node by node), `parity.py` (bed speed at the cells' corners
+  against their centres).
+
+- **Point spread functions for the ice sheet's misfit Hessian, against the low rank**
+  (`localhessian.psf_from_combs`, `applications/icesheet/hessian_compare.py`).  The columns of
+  sample points on every `t`-th node of the parameter's lattice, read off the products with
+  combs, are translated to every node and interpolated (bilinear weights; each column divided
+  by the masses of its two nodes, so that the leaves of an adapted mesh compare), as the
+  Marmousi application does on its lattice; `taper=True` multiplies every entry by Wendland's
+  compactly supported positive definite function of its distance, which keeps exact columns
+  positive (a cut-off does not).  The comparison script scores any of them, the low rank of a
+  running Laplace approximation's basis and their combinations by their errors on test vectors
+  and as preconditioners of `H + R` with the true Hessian.  On the 5 km inversion with shelves
+  the PSF from 144 products is within 8 % of the Hessian in the quadratic form of prior
+  samples (the low rank: 13 % from 16 140), but no sparse approximation is positive against
+  the prior: the data outweigh it up to 6747 times and a floating shelf's response is not
+  local.  Shifted by 18 times the prior, the tapered matrix preconditions the Newton system in
+  213 iterations, where the low rank needs 4000 to 8000 products for as few.
+
+- **Deflated restarting for the ice sheet's matrix-free solver** (flexible GCRO-DR,
+  `scale.py --deflate K`, `matrixfree.ColumnStokes._fgcrodr`).  Restarted FGMRES threw
+  away, at every restart, the few slow directions that a piece of floating ice held by
+  almost nothing leaves the preconditioned operator; the solver now keeps K harmonic Ritz
+  vectors of the preconditioned operator from one cycle of a solve to the next (Parks et
+  al. 2006; the flexible variant of Carvalho, Gratton, Lago and Vasseur 2011).  On the
+  2 km problem with shelves the Newton solves took 21 % fewer Krylov iterations, none
+  stopped at the 300 allowed, and a solve went on to 8e-13 of the loads where restarted
+  FGMRES stalled near 1e-9.  `--deflate-recycle` carries the space from one solve to the
+  next as well; across the inexact solves of a Newton iteration that cost iterations
+  (463 against 344 at 10 km), so it is off.
+
+- **The ice sheet's Jacobian without hypre's triple products** (`fastjac.GalerkinJacobian`,
+  `run.py --jacobian galerkin`).  On an adapted mesh the hanging nodes make the prolongation
+  of both spaces a weighted one, so every block went through the library's triple product
+  `P^T X P` (two hypre products on the host), and the Jacobian then glued the three blocks
+  with `HypreParMatrixFromBlocks`: 61 % of a Newton step of the 5 km inversion (py-spy), for
+  values whose places never change.  The maps from the blocks' local-dof accumulators to the
+  monolithic CSR are now made once (30 s at 10 km, 104 s at 5 km), and each Newton step is
+  one gather over them (numba, in the job's threads).  The matrix is hypre's, pattern
+  included, to 1e-15 in every row (`tools/fastjac_test.py` in the Nexus scripts): a Jacobian
+  takes 3.6 s instead of 9.5 at 10 km and 8.0 s instead of 33.4 at 5 km, and a forward solve
+  from rest at 10 km 213 s instead of 295, with the same Newton steps, the same cost to every
+  digit and the gradient to 1e-11.  One rank and the direct solver, which takes the host CSR
+  as it is (`HostCSR`); `--jacobian hypre`, the default, keeps the `HypreParMatrix`.
+- **The ice sheet's face terms on the faces' own dofs** (`stokes.FaceTable`, on with
+  `ICESHEET_FACE_DOFS=1`).  The element matrices of the bed, the land margins and the
+  shelves' base are the adjacent hexahedron's, 81 x 81 for Q2, and their densities take no
+  gradient: the 54 dofs whose shape functions vanish on the face hold exact zeros, 8/9 of the
+  entries (960 million a Newton step at 5 km), computed, copied to the host and summed with
+  `np.add.at` for nothing.  They are left out, checked on each group's first matrices; the
+  matrix is the same (to the last bit at 10 km).
+
+- **GMRES-based refinement in the ice sheet's direct solver.**  `gpu_direct.CuDSSDirect`
+  refines the solutions of single-precision factors by flexible GMRES in double precision
+  with the single-precision solve as its preconditioner (`refinement="gmres"`, the default
+  with `--factors single`; stationary sweeps stay the default with double factors).  The
+  sweeps stalled with single factors on the adapted 10 km mesh with its shelves, and
+  Newton's method with them; with GMRES the state, the gradient and a Gauss-Newton Hessian
+  action of that mesh at the realistic MAP point equal the double factors' to 5e-16, 3e-12
+  and 2e-8 (`counts["gmres"]`, `counts["gmres_short"]` say how many iterations it took and
+  how many solves stopped short of the tolerance).
+
+- **The clocks of the ice sheet's collapsed problem.**  `ColumnStokes` prints, at every
+  linearization point, the seconds of every step of the collapsed problem's assembly on the
+  host and of its frame of the bed, on the slowest and the fastest rank (`_steps`): a slow
+  step on one rank is a wait on all the others.  They found the 1 km step's set-up (730 to
+  1060 s a linearization point on 8 nodes) in the kernel's compaction of memory for NumPy's
+  huge pages; with `NUMPY_MADVISE_HUGEPAGE=0` it takes 67 s (README, "NumPy's huge pages on
+  many nodes").
+
+- **A rule at the nodes for boundary terms** (`fem.boundary.nodal_rule(order)` as the
+  quadrature degree of `get_boundary_batches`): the Gauss-Lobatto rule at the nodes of the
+  faces of an H1 space, with which a boundary term couples no two nodes (a lumped penalty or
+  boundary mass).  `test_boundary` checks that the boundary mass it gives is diagonal and
+  holds the consistent mass's row sums.
+- **The ice sheet's penalties at the nodes** (`IceSheet(penalty="lumped")`, `--penalty lumped`
+  of `scale.py` and `run.py`): the penalties on the normal velocity at the bed and on the
+  velocity at the land margins in a kernel of their own on that rule.  The consistent
+  penalty ties neighbouring columns with its 1e6, which neither the matrix-free solver's
+  solves on the columns nor its Schur complement of the columns hold: the preconditioned
+  system had eigenvalues of 0.005 and below zero on steep beds at 2 km.  Lumped, the first
+  two linear solves of the 2 km mesh (214 million unknowns, 64 ranks) take 14 and 19
+  iterations where they took 27 and 94 to 150; at 20 km the discharge moves from 1444 to
+  1436 Gt/a.
+- **The collapsed problem of the matrix-free solver in the frame of the bed**
+  (`ColumnStokes(coarse_frame="bed")`, `scale.py --coarse-frame bed`): on the columns whose own
+  block is the penalty on the normal velocity the collapsed problem holds the two velocities
+  along the bed, and the normal one is left to the solves on the columns.  BoomerAMG
+  (`--coarse amg`, now with one level of aggressive coarsening) then takes 19 and 11
+  iterations on the 41 million unknowns of the 2 km collapsed matrix where it took 82 and
+  75 on u, v and w, and the block-Jacobi factorization more than 100 and 91.
+- **The line search of the ice sheet's Newton method** tries, where it halved the step, the
+  least of the parabola through the squared residual at 0, 1/2 and 1 as well, and prints the
+  residual at every step it tried (at 2 km nine whole steps in a row were refused in the last
+  stage of the continuation).
+- **The shelves' stiffness taken from another run is kept within its 1 and 99 %**
+  (`stokes.parameter_from_run`): an inversion's tails compensate for its grid's grounding
+  line (-5 on a pocket of floating ice that 10 km cells hemmed in, which ran at 33 km/a on
+  2 km cells).
+- **Fixed V-cycles for the collapsed problem** (`scale.py --coarse-krylov none
+  --coarse-maxit k`): k cycles of its preconditioner alone, the same linear operator at every
+  application of FGMRES's, where a Krylov method inside it is not.  Two of BoomerAMG's in the
+  frame of the bed took the iterations of four of GMRES with it at 2 km, in two thirds of the
+  time.
+- **Tools for a solver that stalls** (ice sheet): `HM_DUMP_COLLAPSED=<folder>` writes the
+  collapsed matrix and its first right-hand sides, and `coarse_bench.py` times hypre's
+  preconditioners on them on the host; `HM_KRYLOV_DIAG=1` prints the largest eigenvalue of
+  the columns' solves, the residual by its parts in the plain norm and in one weighted by the
+  diagonal, and the Ritz values of every cycle; `HM_DUMP_RITZ=<folder>` and
+  `HM_DUMP_RESIDUAL=<folder>` write where the vectors of the smallest Ritz values and the
+  residual of a solve that stopped short are, column by column.  `scale.py --augment k`
+  keeps the corrections of the last `k` cycles among FGMRES's directions (LGMRES).
+- **The boundary entries of a CSR assembly find their slots once.**
+  `csrassemble.add_boundary_entries` searched every entry of every boundary group in the
+  whole pattern at every assembly (half a minute a Newton step for 55 000 faces of 81 x 81
+  entries); the slots are kept with the pattern and the groups' tables.
+- **The ice sheet with its floating shelves, on Bedmap3** (`--grid bedmap3 --cell KM`,
+  `antarctica.Bedmap3Grid`): the grounded ice and the shelves of Bedmap3 (Pritchard et
+  al. 2025, 500 m), no friction, the sea's pressure and a buoyancy spring on a shelf's base,
+  hydrostatic shelves (the grounding line's nodes included), calving fronts of their own,
+  the friction on the grounded footprint, and the discharge across the grounding line, the
+  discharge of the grounded ice and the calving flux as predictions.  Margins are told
+  apart by what lies across them, water or land.
+- **The shelves' stiffness inverted with the friction** (`--shelf-rheology invert`): the
+  parameter is the friction on the grounded footprint and the log of the stiffness,
+  `B exp(theta)`, on the shelves; the rate factor follows the parameter (and is kept with a
+  linearization point), and the gradient and the Gauss-Newton blocks take the rate
+  factor's derivative, which the library's kernels give as they give the friction's.  The
+  misfit then holds the shelves' velocity.  At 40 km the gradient and the linearized state
+  agree with finite differences to first order in the step (1.2e-3 and 1.1e-4 at 1e-4) and
+  the Hessian is symmetric to 7e-12.  `scale.py --friction-from` such a run takes the
+  friction and the stiffness each from its own kind of node, onto the new mesh's nodes of
+  the same kind (`stokes.touches_grounded`); one field interpolated across both put part of
+  the friction on the first nodes of the shelves (from the 10 km run onto 5 km cells, 7082
+  nodes off by more than 0.5 in the log, by up to 5.9).
+- **A floor under the noise and a Matern prior for the observed problem**
+  (`run.py --noise-floor`, `--prior matern`).  The paper's noise is 0.003 m/a at ice that
+  does not move, so nearly stagnant nodes carried most of the misfit, and on the adapted
+  mesh the inversion slowed the whole sheet to fit them; the floor (5 m/a, the velocity
+  maps' errors) is added in quadrature.  The paper's prior has a pointwise std of about 25 in
+  beta: at a frozen bed the Laplace posterior is that prior, and at 40 km a sample put beta
+  at -50 near Ross Island and the ice there at 2.4 million m/a.  The Matern prior has the
+  std and the correlation length of `--prior-std` and `--prior-corr`, centred on the mean
+  friction of the driving stress (theta 0 on the shelves).  `--prior-std-shelf` gives the
+  shelves' log stiffness a std of its own: the prior's operator is scaled on the shelves'
+  nodes, which keeps the correlation length (on the adapted 10 km mesh, std 2 and 0.7: 2.02
+  on the grounded nodes and 0.71 on the shelves' further than 150 km from the grounding
+  line, from 300 samples).
+- **Runs that share a folder no longer write over each other's files.**  The temporary
+  names of `run.py`'s records and of the adapted mesh's files held the host and the
+  process id, and two jobs on one node can have the same id (each in its own namespace):
+  two of four `--qoi-share` jobs that started together stopped on a file the other had
+  renamed.  The names hold a random token too.
+- **An adapted mesh** (`--adapt L`, `adaptive.py`): a balanced quadtree of cells over a
+  fine Bedmap3 grid, fine at the margins, at the grounding line and in fast ice, up to
+  `2^L` cells wide in the slow interior, written as a nonconforming MFEM mesh (format v1.1,
+  its hanging vertices declared and watertight).
+- **A refined mesh on a finer grid's geometry** (`scale.py --fine-cell`): after uniform
+  refinement every vertex keeps its height in its column on the base and surface of the
+  grid of the refined cells.  A corner of a floating cell moves only onto a node of the
+  finer grid that touches a floating cell too; a first rule (floating fractions within 0.5)
+  moved 412 corners of shelf cells onto grounded nodes at 10 km and 8341 at 1 km, Ross
+  Island's cap among them, which put a frictionless shelf cell's corner 1.3 km above the
+  sea and the ice there at 145 km/a.
+- **`scale.py` counts a derivative only when its solves finished.**  With `--time-budget`
+  the linear solves return what they have at the deadline; a gradient or a Hessian action
+  cut short that way is recorded as partial (`gradient_partial_s`, `hessian_partial_s`) and
+  done again by the next job of a chain, and the Hessian action is not begun without about
+  twice the adjoint solve's time left.  Before, a Hessian action begun past the deadline
+  reported two incremental solves of one iteration each as done.
+- **The matrix-free solver with shelves**: the blocks of a floating column get a shift on
+  their lowest node's horizontal velocity (nothing else holds it there).  The collapsed
+  problem of a shelf is a membrane's, long-ranged, and on several ranks its incomplete
+  factorization needs more inner iterations than grounded ice: on 8 GPUs at 10 km with four
+  layers a solve to 1e-6 took 139 iterations with `--coarse-maxit 40` and did not get there
+  in 300 with 4; multigrid took 150 at five times the cost of an iteration.  On a refined
+  mesh (5 km cells, 8 layers, 116 million unknowns on 4 GPUs) the conjugate gradients of
+  the collapsed problem stopped after one iteration, on an incomplete factorization that is
+  not positive definite there, and FGMRES made no headway in 300 iterations;
+  `--coarse-krylov gmres` takes the same factorization and the solve to 1e-6 then takes
+  101 iterations.
+
 ### Changed
+
+- **The ice sheet's defaults: a strain-rate floor of 1e-3 /a and deflated restarting.**
+  `scale.py` and `run.py` take `--eps-strain 1e-3` (it was 1e-5): at 2 km the converged
+  solves took 4 Newton steps instead of 8 and a third of the time, and their linear solves
+  no longer stalled; the shelves run about 11 % faster at the same parameter, so a parameter
+  calibrated with the old floor wants its shelves nudged again.  `scale.py` takes
+  `--deflate 4` (it was 0, restarted FGMRES).  A folder of an earlier `run.py` run resumes
+  with `--eps-strain 1e-5`; without it `run.py` refuses, since its settings differ.
+
+- **The ice sheet's direct solver scales its matrix in place and does not sort it.**
+  `CuDSSDirect` kept an array of every entry's row and scaled the matrix with expressions
+  that made three temporaries of its size, and CuPy sorted a copy of it at the first
+  product of every factorization (hypre's rows hold their diagonal first), which it then
+  kept: 40 GB at the adapted 5 km mesh (0.86 billion entries), which ran out of a 96 GB
+  card.  Two kernels over the rows now find the rows' maxima and scale the entries in
+  place, and the matrix is declared canonical (cuSPARSE's products do not need sorted rows).
+  The refined solves of the 10 km mesh take a quarter of their time (1.8 s for 22, from
+  7.5), with the same solutions; the rows' maxima are exact (CuPy's `maximum.at` on doubles
+  was off by up to 3e-7, which only changed the scaling).
 
 - **The documentation quotes the measurements of version 0.1.0.**  The README and the GPU
   and performance guides give the numbers of November 2026: one node of Frontier, its

@@ -147,16 +147,67 @@ def measure(pb, u, p_, m3, a, rec, write, say):
     rhs.array[:pb.nv] = 0.1 * u.array
     ba = cp.asarray(np.asarray(rhs.array))
     b = cp.concatenate([S.to_layout_u(ba[:pb.nv]), S.to_layout_p(ba[pb.nv:])])
+    box = os.environ.get("HM_PROBE_MASK")
+    if box:
+        # the source zeroed on the columns in a box "x0,x1,y0,y1" (km): a test of whether one place's slow mode
+        # holds a solve up (2026-11-24: a thin floating piece in Lutzow-Holm Bay at 2 km)
+        x0, x1, y0, y1 = (float(v) for v in box.split(","))
+        g = pb.columns.grid
+        st = g.h / 2 ** pb.refine / pb.order
+        cx = float(g.xn[0]) + S.cu.ix[:S.cu.nco] * st
+        cy = float(g.yn[0]) + S.cu.iy[:S.cu.nco] * st
+        inbox = (cx > x0) & (cx < x1) & (cy > y0) & (cy < y1)
+        b[:S.nu].reshape(S.cu.nco, S.cu.L, 3)[cp.asarray(inbox)] = 0.0
+        say("measure: the source zeroed on %d columns in the box %s km" % (comm.allreduce(int(inbox.sum())), box))
 
     def setup():
         S.factorizations = 0                  # the patches anew in every set-up that is timed, whatever --schur-every
         pb._factorize(pb.linearization(u, p_, m3))
         S.coarse(b[:S.nu])                    # hypre factorizes the collapsed matrix in its first solve
 
+    mbox = os.environ.get("HM_PROBE_MODES")
+    if mbox:
+        # coarse modes made of the source's own field (0.1 u) on the floating columns of each box "x0,x1,y0,y1;...":
+        # its x and its y component, each a row (a test of whether the slow mode is the floating piece's own flow)
+        g = pb.columns.grid
+        st = g.h / 2 ** pb.refine / pb.order
+        cx = float(g.xn[0]) + S.cu.ix[:S.cu.nco] * st
+        cy = float(g.yn[0]) + S.cu.iy[:S.cu.nco] * st
+        fl = np.zeros(S.cu.nco, bool) if S.float_cols is None else cp.asnumpy(S.float_cols).astype(bool)
+        rows = []
+        sel = []
+        if mbox.startswith("auto:"):
+            # the floating columns whose surface moves faster than the threshold (m/a): one region
+            top = b[:S.nu].reshape(S.cu.nco, S.cu.L, 3)[:, -1, :2]
+            speed = cp.asnumpy(cp.sqrt((top ** 2).sum(axis=1))) * 10.0 * 1e3     # b = 0.1 u, u in km/a
+            m = fl & (speed > float(mbox.split(":")[1]))
+            say("measure: %d floating columns faster than %s m/a" % (comm.allreduce(int(m.sum())), mbox.split(":")[1]))
+            sel.append(cp.asarray(m))
+        else:
+            for bx in mbox.split(";"):
+                x0, x1, y0, y1 = (float(v) for v in bx.split(","))
+                sel.append(cp.asarray(fl & (cx > x0) & (cx < x1) & (cy > y0) & (cy < y1)))
+        for m in sel:
+            for comp in (0, 1):
+                v = cp.zeros_like(b)
+                v[:S.nu].reshape(S.cu.nco, S.cu.L, 3)[m, :, comp] = b[:S.nu].reshape(S.cu.nco, S.cu.L, 3)[m, :, comp]
+                nrm = float(np.sqrt(S.dot(v, v)))
+                if nrm > 0.0:
+                    rows.append(v / nrm)
+        if rows:
+            S.set_coarse_modes(cp.stack(rows))
+            say("measure: %d coarse modes from the source's field in %s" % (len(rows), mbox))
     parts = ("blocks", "collapsed", "probe", "coarse", "exchange")
     clock("setup_first", setup, parts)
     save()
     say("measure: " + told("setup_first", parts))
+    xstar = None
+    if a.probe == "range":
+        # a right-hand side in the operator's range with a known solution: b = J x*, x* the velocity source above
+        # (0.1 u, no pressure); the solve's error against x* is reported with its residual
+        xstar = b
+        b = S.apply(xstar)
+        say("measure: right-hand side J x* (x* = 0.1 u): |b| %.4e, |x*| %.4e" % (np.sqrt(S.dot(b, b)), np.sqrt(S.dot(xstar, xstar))))
     clock("apply_first", lambda: S.apply(b))
     clock("apply", lambda: S.apply(b), ("exchange",), R)
     save()
@@ -191,11 +242,63 @@ def measure(pb, u, p_, m3, a, rec, write, say):
     save()
     say("measure: " + told("setup", parts))
     S.rtol, S.maxit = a.rtol, maxit
+    if os.environ.get("HM_MEASURE_MAXIT"):
+        S.maxit = int(os.environ["HM_MEASURE_MAXIT"])  # a cap on the measured solves (diagnosis runs)
     if a.krylov_count:
         x, its, rel = S.fgmres(b)
-        rec["solve"] = dict(rtol=a.rtol, iterations=int(its), residual=float(rel))
-        say("measure: a solve to %.1e from the same state takes %d Krylov iterations (%.2e of the first residual)"
-            % (a.rtol, its, rel))
+        rec["solve"] = dict(rtol=a.rtol, iterations=int(its), residual=float(rel), probe=a.probe)
+        if rel > a.rtol and os.environ.get("HM_DUMP_RESIDUAL"):
+            S._dump_residual(b, x)              # where a solve that stopped short left its residual
+        err = ""
+        if xstar is not None:
+            e = x - xstar
+            rec["solve"]["error"] = float(np.sqrt(S.dot(e, e) / S.dot(xstar, xstar)))
+            nu = S.nu
+            rec["solve"]["error_velocity"] = float(np.sqrt(S.dot(e[:nu], e[:nu]) / S.dot(xstar[:nu], xstar[:nu])))
+            err = "; error against x* %.2e (velocity %.2e)" % (rec["solve"]["error"], rec["solve"]["error_velocity"])
+            folder = os.environ.get("HM_DUMP_ERROR")
+            if folder:
+                # where the error is left, column by column: the slow modes that the right-hand side hardly excites
+                cu, cq = S.cu, S.cq
+                if comm.rank == 0:
+                    os.makedirs(folder, exist_ok=True)
+                comm.Barrier()
+                eu = e[:nu].reshape(cu.nco, cu.L, 3)
+                xu = xstar[:nu].reshape(cu.nco, cu.L, 3)
+                fl = (np.zeros(cu.nco, bool) if S.float_cols is None else cp.asnumpy(S.float_cols).astype(bool))
+                np.savez(os.path.join(folder, "err_%05d.npz" % comm.rank),
+                         eu=cp.asnumpy(cp.sqrt((eu ** 2).sum(axis=(1, 2)))), xu=cp.asnumpy(cp.sqrt((xu ** 2).sum(axis=(1, 2)))),
+                         eu_h=cp.asnumpy(cp.sqrt((eu[:, :, :2] ** 2).sum(axis=(1, 2)))),
+                         eu_mean=cp.asnumpy(eu[:, :, :2].mean(axis=1)), ix=cu.ix[:cu.nco], iy=cu.iy[:cu.nco], floating=fl,
+                         ep=cp.asnumpy(cp.sqrt((e[nu:].reshape(cq.nco, cq.L) ** 2).sum(axis=1))),
+                         pix=cq.ix[:cq.nco], piy=cq.iy[:cq.nco])
+        say("measure: a solve to %.1e from the same state takes %d Krylov iterations (%.2e of the first residual)%s"
+            % (a.rtol, its, rel, err))
+        tols = os.environ.get("HM_MEASURE_RTOLS")
+        if tols and xstar is not None:
+            # the error against x* as the tolerance tightens (each a solve from zero): with the range probe a residual
+            # of 1e-6 can leave tens of percent of x* along the slow modes, which J shrinks (2026-11-24, multigrid tests)
+            rec["solves"] = []
+            for t in (float(v) for v in tols.split(",")):
+                S.rtol = t
+                x, its2, rel2 = S.fgmres(b)
+                e = x - xstar
+                row = dict(rtol=t, iterations=int(its2), residual=float(rel2),
+                           error=float(np.sqrt(S.dot(e, e) / S.dot(xstar, xstar))),
+                           error_velocity=float(np.sqrt(S.dot(e[:S.nu], e[:S.nu]) / S.dot(xstar[:S.nu], xstar[:S.nu]))))
+                rec["solves"].append(row)
+                write(rec)
+                say("measure: to %.0e: %d iterations (%.2e), error against x* %.2e (velocity %.2e)"
+                    % (t, its2, rel2, row["error"], row["error_velocity"]))
+            S.rtol = a.rtol
+        if os.environ.get("HM_MEASURE_VELOCITY") and xstar is not None:
+            # the velocity probe's case (b = x* = 0.1 u, what --probe velocity solves) from the same set-up: both
+            # cases of the multigrid tests without a second set-up (minutes at 1 km)
+            x, its2, rel2 = S.fgmres(xstar)
+            rec["solve_velocity"] = dict(rtol=a.rtol, iterations=int(its2), residual=float(rel2))
+            write(rec)
+            say("measure: the velocity probe (b = 0.1 u) to %.1e takes %d Krylov iterations (%.2e of the first residual)"
+                % (a.rtol, its2, rel2))
     rec["solver"] = S.describe()
     save()
     d = rec["memory_gib"]
@@ -204,9 +307,54 @@ def measure(pb, u, p_, m3, a, rec, write, say):
                                  d["host_peak"]["max"]))
 
 
+def tongue_modes(S, pb, comm, boxes):
+    """The rigid in-plane motions of the floating columns in every box of ``boxes`` ("x0,x1,y0,y1;..." km): a
+    translation along x, one along y and a rotation about the floating part's centroid, the same at every level,
+    each a row in the solver's layout (the pressure's part zero), of unit norm: ``set_coarse_modes``'s space."""
+    cp, cu = S.cp, S.cu
+    g = pb.columns.grid
+    st = g.h / 2 ** pb.refine / pb.order
+    cx = float(g.xn[0]) + cu.ix[:cu.nco] * st
+    cy = float(g.yn[0]) + cu.iy[:cu.nco] * st
+    fl = np.zeros(cu.nco, bool) if S.float_cols is None else cp.asnumpy(S.float_cols).astype(bool)
+    rows = []
+    for box in boxes.split(";"):
+        x0, x1, y0, y1 = (float(v) for v in box.split(","))
+        m = fl & (cx > x0) & (cx < x1) & (cy > y0) & (cy < y1)
+        n = comm.allreduce(int(m.sum()))
+        if n == 0:
+            continue
+        xc, yc = comm.allreduce(float(cx[m].sum())) / n, comm.allreduce(float(cy[m].sum())) / n
+        for kind in range(3):
+            v = np.zeros((cu.nco, cu.L, 3))
+            if kind == 0:
+                v[m, :, 0] = 1.0
+            elif kind == 1:
+                v[m, :, 1] = 1.0
+            else:
+                v[m, :, 0] = -(cy[m] - yc)[:, None]
+                v[m, :, 1] = (cx[m] - xc)[:, None]
+            full = np.concatenate([v.ravel(), np.zeros(S.npr)])
+            rows.append(full / np.sqrt(comm.allreduce(float(full @ full))))
+        if comm.rank == 0:
+            print("  coarse modes: %d floating columns in %s km, centroid (%.0f, %.0f)" % (n, box, xc, yc), flush=True)
+    return cp.asarray(np.array(rows)) if rows else None
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=" ".join(__doc__.split("\n\n")[0].split()))
     p.add_argument("--res", type=int, default=4, help="grid cell = 5 km x res")
+    p.add_argument("--grid", choices=("albmap", "bedmap3"), default="albmap",
+                   help="ALBMAP's grounded ice, or Bedmap3's grounded ice and floating shelves (antarctica.Bedmap3Grid)")
+    p.add_argument("--cell", type=float, default=None, help="bedmap3: the grid's cell, km (a multiple of 0.5)")
+    p.add_argument("--fine-cell", type=float, default=None,
+                   help="bedmap3 with --refine: put the refined mesh's vertices on the base and surface of the Bedmap3 "
+                        "grid of this cell (km; the refined cells' size), so that the refinement resolves the data's "
+                        "geometry and not the columns' bilinear one")
+    p.add_argument("--friction-from", default=None,
+                   help="the friction of the MAP point of the run in this folder (its map.npy; linear between its nodes, "
+                        "the nearest outside them) instead of the one of the driving stress; of a joint inversion "
+                        "(--shelf-rheology invert) the shelves' stiffness too, each from its own kind of node")
     p.add_argument("--nz", type=int, default=4, help="hexahedra per column")
     p.add_argument("--solver", choices=("dd", "columns", "cudss"), default="dd",
                    help="dd: every rank's velocity block factorized; columns: no matrix at all (matrixfree.py), "
@@ -225,19 +373,106 @@ def main(argv=None):
                    help="columns: the Chebyshev steps take down the spectrum from its top to 1 / this of it")
     p.add_argument("--coarse-maxit", type=int, default=20, help="columns: iterations of a solve of the collapsed problem at most")
     p.add_argument("--coarse-rtol", type=float, default=1e-2, help="columns: tolerance of a solve of the collapsed problem")
+    p.add_argument("--coarse-krylov", choices=("cg", "gmres", "none"), default="cg",
+                   help="columns, several ranks: the Krylov method of the collapsed problem (gmres takes an incomplete "
+                        "factorization that is not positive definite, as with shelves on fine meshes; none: --coarse-maxit "
+                        "cycles of the preconditioner alone, the same linear operator at every application)")
     p.add_argument("--coarse", choices=("ilu", "amg", "direct"), default="ilu",
                    help="columns: the collapsed problem by conjugate gradients with an incomplete factorization of "
                         "every rank's part or with algebraic multigrid, on the host, or (one rank) by a factorization "
                         "on the card")
+    p.add_argument("--penalty", choices=("consistent", "lumped"), default="consistent",
+                   help="the rule of the penalties on the bed and the land margins: the faces' Gauss rule, or (lumped) "
+                        "the rule at their nodes, with which the penalty stays within a column (what the matrix-free "
+                        "solver's solves on the columns and its Schur complement take exactly)")
+    p.add_argument("--penalty-normals", choices=("face", "node"), default="face",
+                   help="the normal of u . n = 0 on the bed: each face's own (the faces of different slopes at a "
+                        "cell's corner lock the ice there) or one a node, the mean of its faces' (stokes.IceSheet."
+                        "_node_normals; with the consistent penalty that field interpolated at the Gauss points, "
+                        "_gauss_node_normals)")
+    p.add_argument("--eps-strain", type=float, default=1e-3,
+                   help="the strain-rate floor of Glen's law (1/a): 1e-3 by default (1e-5 before 2026-11-22: at 2 km the "
+                        "converged solves then took twice the Newton steps and stalled near 1e-8 of the loads); 3e-3 is "
+                        "the usual 1e-10 /s (Isaac et al. 2015)")
+    p.add_argument("--deflate", type=int, default=4,
+                   help="columns: flexible GCRO with deflated restarting, this many harmonic Ritz vectors kept between "
+                        "the cycles of a solve (matrixfree.ColumnStokes._fgcrodr; 0: restarted FGMRES, the default before "
+                        "2026-11-22): a piece of floating ice that almost nothing holds leaves the operator a near-null "
+                        "mode that stalls restarted FGMRES")
+    p.add_argument("--deflate-recycle", action="store_true",
+                   help="with --deflate: the space kept between the solves of a Newton iteration too (GCRO-DR's recycling)")
+    p.add_argument("--augment", type=int, default=0,
+                   help="columns: the corrections of the last this many cycles are among the search directions of a "
+                        "cycle (LGMRES): a restart keeps what it found of the few modes the preconditioner leaves")
+    p.add_argument("--coarse-frame", choices=("xyz", "bed"), default="xyz",
+                   help="columns: the collapsed problem on u, v and w, or (bed) on the two velocities along the bed "
+                        "where the penalty on the normal velocity holds a column (multigrid sees the grounded columns' "
+                        "sliding then)")
     p.add_argument("--schur-every", type=int, default=1,
                    help="columns: the patches of the Schur complement made anew at every this many Newton steps "
                         "(--measure makes them in every set-up it times)")
+    p.add_argument("--setup-every", type=int, default=1,
+                   help="columns: the preconditioner (the columns' blocks, the collapsed problem's multigrid, the Schur "
+                        "patches) kept for up to this many Newton steps of a stage, and made anew sooner when the last "
+                        "solve's fall per iteration is less than half the first's after the set-up (the Jacobian is "
+                        "always the current one; 1: a set-up at every step, as before 2026-11-24)")
+    p.add_argument("--tongue-boxes", default=None,
+                   help="columns: boxes \"x0,x1,y0,y1;...\" (km) around floating tongues: the rigid in-plane motions of the "
+                        "floating columns in each (two translations and a rotation) as a coarse space of the preconditioner "
+                        "(matrixfree.ColumnStokes.set_coarse_modes, A-DEF1; 2026-11-24)")
+    p.add_argument("--multigrid", type=int, default=0, choices=(0, 2),
+                   help="columns: 2 = a coupled two-grid V-cycle as the preconditioner (multilevel.TwoLevelStokes), its "
+                        "coarse level the mesh before the last refinement (needs --refine 1 or more); 0: the columns and "
+                        "the collapsed problem as before (2026-11-24, a prototype)")
+    p.add_argument("--mg-levels", type=int, default=2, choices=(2, 3),
+                   help="multigrid: 3 = a third level, the mesh two refinements back: the V-cycle on the middle level too, "
+                        "the current preconditioner on the coarsest alone (needs --refine 2 or more)")
+    p.add_argument("--mg-coarsest-its", type=int, default=None,
+                   help="multigrid, --mg-levels 3: FGMRES iterations on the coarsest level (0: its preconditioner once; "
+                        "default: --mg-coarse-its)")
+    p.add_argument("--mg-sweeps", type=int, default=2, help="multigrid: smoothing steps before and after the coarse level")
+    p.add_argument("--mg-inner", type=int, default=0,
+                   help="multigrid: GMRES steps on the lines' Schur complement in a smoothing step (0: its patches once)")
+    p.add_argument("--mg-coarse-its", type=int, default=0,
+                   help="multigrid: FGMRES iterations on the coarse level at the most (0: its preconditioner once)")
+    p.add_argument("--mg-coarse-rtol", type=float, default=0.1, help="multigrid: tolerance of the coarse level's FGMRES")
+    p.add_argument("--mg-scale", type=float, default=1.1,
+                   help="multigrid: the smoother's lambda, times the largest eigenvalue of D^-1 A found by Lanczos")
+    p.add_argument("--mg-geometry", choices=("fine", "own"), default="fine",
+                   help="multigrid: the coarse level's vertices on the fine level's base and surface (--fine-cell's grid; "
+                        "fine) or on its own grid's (own)")
+    p.add_argument("--mg-held", default="",
+                   help="multigrid: \"ratio,nz\" of the test for the bed-held columns whose normal velocity the "
+                        "transfers drop (default 30,0.5; sets HM_MG_HELD)")
+    p.add_argument("--mg-mask-gz", type=float, default=0.0,
+                   help="multigrid: leave the 3D coarse level out of the floating columns and of the grounded ones "
+                        "with floating ice within this many km (a test)")
+    p.add_argument("--mg-line-fix", type=int, default=0,
+                   help="multigrid: 1 adds an undamped column solve on the velocity after the coarse correction (a test)")
+    p.add_argument("--mg-coarse-pressure", type=int, default=1,
+                   help="multigrid: 0 drops the pressure of the coarse correction (a test)")
+    p.add_argument("--mg-mask-floating", type=int, default=0,
+                   help="multigrid: 1 leaves the 3D coarse level out of the floating columns (a test)")
+    p.add_argument("--mg-collapsed", type=int, default=0, choices=(0, 1),
+                   help="multigrid: 1 = also the fine level's collapsed problem (its multigrid on the host) as a second "
+                        "coarse space between the smoothing and the coarse level")
+    p.add_argument("--mg-galerkin", type=int, default=0, choices=(0, 1),
+                   help="multigrid: 1 = the coarse level's products with its Jacobian through the fine level (R K P, a "
+                        "fine product each), its preconditioner its own (a test of the coarse operator's consistency)")
+    p.add_argument("--mg-project", type=int, default=1, choices=(0, 1),
+                   help="multigrid: 1 = the transfers drop the normal velocity at the bed where the penalty holds a column "
+                        "(the coarse level's normals are not the fine mesh's)")
     p.add_argument("--good-step", type=float, default=1.0,
                    help="a whole Newton step is taken without trying shorter ones if it leaves this much of the residual "
                         "or less (1: backtracking as usual)")
     p.add_argument("--refine", type=int, default=0,
                    help="uniform refinements of the mesh of columns (each halves the cells and the layers)")
     p.add_argument("--rtol", type=float, default=1e-6, help="Krylov tolerance of every linear solve (dd)")
+    p.add_argument("--newton-rtol", type=float, default=None,
+                   help="the fall of the residual that ends the forward solve (default the model's, 1e-8): a "
+                        "calibration's solve (tools/calibrate.py, which wants the surface speed to a percent) ends "
+                        "at 5e-4, before the last Newton steps, whose linear solves stop at 300 Krylov iterations "
+                        "at 2 km (5 of 26 steps, 3.4 of the 7.6 solving hours)")
     p.add_argument("--no-derivatives", action="store_true", help="the forward solve only")
     p.add_argument("--gradient-only", action="store_true", help="after the forward solve the gradient, not the Hessian action")
     p.add_argument("--steps", type=int, default=0,
@@ -255,6 +490,10 @@ def main(argv=None):
                    help="measure: the residual, the set-up, the product and the preconditioner are each timed once "
                         "(the kernels are compiled then) and this many times more, the set-up after the Krylov "
                         "iterations (the longest part last)")
+    p.add_argument("--probe", choices=("velocity", "range"), default="velocity",
+                   help="measure: the right-hand side of the timed and counted solves: 0.1 u on the velocity (a misfit-"
+                        "like source, as an adjoint solve's), or (range) J x* for x* that vector, a right-hand side in "
+                        "the operator's range whose solution is known (the error is reported)")
     p.add_argument("--krylov-count", action="store_true",
                    help="measure: one solve to --rtol from the same state as well, for its count of Krylov iterations")
     p.add_argument("--checkpoint", default=None,
@@ -297,6 +536,9 @@ def main(argv=None):
     if a.measure and (a.solver != "columns" or a.steps or a.checkpoint or a.save_state or min(a.repeats, a.krylov_its) < 1):
         raise SystemExit("--measure goes with --solver columns, without --steps, --checkpoint or --save-state (it solves "
                          "nothing), and with --repeats and --krylov-its of 1 at least" if rank0 else 1)
+    if a.multigrid and (a.solver != "columns" or a.refine < a.mg_levels - 1 or a.tongue_boxes or a.setup_every > 1):
+        raise SystemExit("--multigrid goes with --solver columns and --refine 1 or more (its coarse level is the mesh "
+                         "before the last refinement), without --tongue-boxes or --setup-every" if rank0 else 1)
 
     def say(*x):
         if rank0:
@@ -347,19 +589,112 @@ def main(argv=None):
             raise SystemExit("the solution in %s is on a mesh refined %d times, this one %d" % (a.start_from, saved_refine, a.refine))
     carried = bool(a.start_from) and not resumed and a.refine > 0 and saved_refine == 0
     t0 = time.time()
-    grid = an.ModelGrid.load(a.res, comm=comm)
+    if a.grid == "bedmap3":
+        if a.cell is None:
+            raise SystemExit("--grid bedmap3 needs --cell" if rank0 else 1)
+        grid = an.load_grid("bedmap3", int(round(2 * a.cell)), comm=comm)
+    else:
+        grid = an.ModelGrid.load(a.res, comm=comm)
+    fine = None
+    if a.fine_cell:
+        if a.grid != "bedmap3" or not a.refine or abs(a.fine_cell - grid.h / 2 ** a.refine) > 1e-9:
+            raise SystemExit("--fine-cell goes with --grid bedmap3 and --refine, and is the refined cells' size (%g km)"
+                             % (grid.h / 2 ** a.refine) if rank0 else 1)
+        fine = an.load_grid("bedmap3", int(round(2 * a.fine_cell)), comm=comm)
     cols = an.Columns(grid, a.nz)
-    pb = st.IceSheet(cols, comm, refine=a.refine, solver=None, verbose=rank0,
+    # an inversion that took the shelves' stiffness with the friction gives both (its map.npy holds theta on the shelves)
+    joint = False
+    cap = None
+    if a.friction_from and a.grid == "bedmap3":
+        was = comm.bcast(json.load(open(os.path.join(a.friction_from, "args.json"))) if rank0 else None)
+        joint = was.get("shelf_rheology", "fixed") == "invert"
+        # and its friction law: the cap on the coefficient that its inversion had (run.py's 1e6 MPa a/km
+        # for observed data), without which its parameter is not the same friction
+        cap = was.get("friction_cap") or None
+    pb = st.IceSheet(cols, comm, refine=a.refine, solver=None, verbose=rank0, fine_grid=fine, shelf_rheology=joint,
                      partition="columns" if a.solver in ("dd", "columns") else "metis",
-                     on_mesh=through_refinement if carried else None)
+                     on_mesh=through_refinement if carried else None, penalty=a.penalty, friction_cap=cap,
+                     penalty_normals=a.penalty_normals, eps_strain=a.eps_strain)
+    if a.newton_rtol:
+        pb.forward_rtol = a.newton_rtol
+    # --multigrid: the same ice sheet on the mesh before the last refinement, the coarse level of the V-cycle (cut into the
+    # same columns: its cells are the parents of the fine ones on every rank)
+    pbc = None
+    if a.multigrid:
+        # its vertices on the fine level's geometry (--fine-cell's grid) where they lie on that grid's nodes, which the
+        # fine mesh's own vertices there are on (--mg-geometry fine); "own": the coarse grid's (or a grid of its cells'
+        # size), whose layers' thicknesses differ from the fine mesh's at the margins (B 47 % off at 8 -> 4 km)
+        if a.mg_geometry == "fine":
+            fine_c = fine
+        else:
+            fine_c = an.load_grid("bedmap3", int(round(2 * grid.h / 2 ** (a.refine - 1))), comm=comm) \
+                if a.fine_cell and a.refine > 1 else None
+        pbc = st.IceSheet(cols, comm, refine=a.refine - 1, solver=None, verbose=False, fine_grid=fine_c,
+                          shelf_rheology=joint, partition="columns", penalty=a.penalty, friction_cap=cap,
+                          penalty_normals=a.penalty_normals, eps_strain=a.eps_strain,
+                          fine_geometry_always=a.mg_geometry == "fine" and fine_c is not None)
+        szc = pbc.summary()
+        say("multigrid: the coarse level, %g km cells and %d layers: %d unknowns"
+            % (grid.h / 2 ** (a.refine - 1), a.nz * 2 ** (a.refine - 1), szc["velocity_dofs"] + szc["pressure_dofs"]))
+    # --mg-levels 3: the mesh two refinements back as well, the coarsest level (the middle one then a V-cycle itself)
+    pbcc = None
+    if a.multigrid and a.mg_levels == 3:
+        pbcc = st.IceSheet(cols, comm, refine=a.refine - 2, solver=None, verbose=False, fine_grid=fine_c,
+                           shelf_rheology=joint, partition="columns", penalty=a.penalty, friction_cap=cap,
+                           penalty_normals=a.penalty_normals, eps_strain=a.eps_strain,
+                           fine_geometry_always=a.mg_geometry == "fine" and fine_c is not None)
+        szcc = pbcc.summary()
+        say("multigrid: the coarsest level, %g km cells and %d layers: %d unknowns"
+            % (grid.h / 2 ** (a.refine - 2), a.nz * 2 ** (a.refine - 2), szcc["velocity_dofs"] + szcc["pressure_dofs"]))
+    if a.friction_from:
+        # a calibrated parameter's stiffness of the grounded ice (tools/calibrate.py): x, y, theta at its
+        # friction's nodes, the rate factor there times exp(theta)
+        gt = os.path.join(a.friction_from, "grounded_theta.npy")
+        if comm.bcast(os.path.exists(gt) if rank0 else None):
+            pts = comm.bcast(np.load(gt) if rank0 else None)
+            lo, hi = pb.soften_grounded(pts)
+            say("rheology: the grounded ice's rate factor times exp(theta) of %s (%d nodes; theta %.3f to %.3f here)"
+                % (gt, pts.shape[0], lo, hi))
+            if pbc is not None:
+                pbc.soften_grounded(pts)
+            if pbcc is not None:
+                pbcc.soften_grounded(pts)
     if a.solver == "cudss":
         import gpu_direct
         pb.solver = gpu_direct.CuDSSDirect(comm, precision=a.factors)
     elif a.solver == "columns":
         import matrixfree
-        pb.solver = matrixfree.ColumnStokes(pb, rtol=a.rtol, forcing=a.forcing, restart=a.restart, coarse_maxit=a.coarse_maxit,
-                                            coarse_rtol=a.coarse_rtol, schur_every=a.schur_every, sweeps=a.sweeps,
-                                            smooth_range=a.smooth_range, coarse=a.coarse, wait=a.measure)
+        kw = dict(rtol=a.rtol, forcing=a.forcing, restart=a.restart, coarse_maxit=a.coarse_maxit,
+                  coarse_rtol=a.coarse_rtol, schur_every=a.schur_every, sweeps=a.sweeps,
+                  smooth_range=a.smooth_range, coarse=a.coarse, wait=a.measure,
+                  coarse_krylov=a.coarse_krylov, coarse_frame=a.coarse_frame, augment=a.augment,
+                  deflate=a.deflate, deflate_recycle=a.deflate_recycle, setup_every=a.setup_every)
+        if a.multigrid:
+            import multilevel
+            if a.mg_held:
+                os.environ["HM_MG_HELD"] = a.mg_held
+            middle = None
+            if pbcc is not None:
+                # the middle level: the same V-cycle over the coarsest (its preconditioner applied once a cycle above)
+                mkw = dict(kw)
+                mkw.update(deflate=0, deflate_recycle=False, setup_every=1, forcing=False, restart=2, verbose=False)
+                middle = multilevel.TwoLevelStokes(pbc, pbcc, nu=a.mg_sweeps, inner=a.mg_inner,
+                                                   level_its=a.mg_coarse_its if a.mg_coarsest_its is None else a.mg_coarsest_its,
+                                                   level_rtol=a.mg_coarse_rtol, scale=a.mg_scale,
+                                                   project_bed=bool(a.mg_project), fine_collapsed=bool(a.mg_collapsed),
+                                                   **mkw)
+            pb.solver = multilevel.TwoLevelStokes(pb, pbc, nu=a.mg_sweeps, inner=a.mg_inner, level_its=a.mg_coarse_its,
+                                                  level_rtol=a.mg_coarse_rtol, scale=a.mg_scale,
+                                                  project_bed=bool(a.mg_project), fine_collapsed=bool(a.mg_collapsed),
+                                                  mask_floating=bool(a.mg_mask_floating), mask_gz=a.mg_mask_gz,
+                                                  line_fix=bool(a.mg_line_fix), coarse_pressure=bool(a.mg_coarse_pressure),
+                                                  coarse_solver=middle, **kw)
+            if a.mg_galerkin:
+                pb.solver.use_galerkin()
+        else:
+            pb.solver = matrixfree.ColumnStokes(pb, **kw)
+        if a.tongue_boxes:
+            pb.solver.set_coarse_modes(tongue_modes(pb.solver, pb, comm, a.tongue_boxes))
     else:
         pb.solver = st.BlockFGMRES(pb, rtol=a.rtol)
     pb.good_step = a.good_step
@@ -372,17 +707,51 @@ def main(argv=None):
            sz["pressure_dofs"], sz["parameters"], comm.size, t_setup))
     m = pb.Vm.vector()
     xy = pb.Vm.coordinates()
-    # the friction at the nodes of the grid, between them (a refined mesh) interpolated in its log
-    logf = np.log(grid.driving_stress_friction())
-    fx, fy = (xy[:, 0] - grid.xn[0]) / grid.h, (xy[:, 1] - grid.yn[0]) / grid.h
-    I, J = np.floor(fx + 1e-9).astype(int), np.floor(fy + 1e-9).astype(int)
-    tx, ty = np.clip(fx - I, 0.0, 1.0), np.clip(fy - J, 0.0, 1.0)
-    I1, J1 = I + (tx > 1e-9), J + (ty > 1e-9)
-    tx, ty = np.where(tx > 1e-9, tx, 0.0), np.where(ty > 1e-9, ty, 0.0)
-    m.array[:] = ((1 - tx) * (1 - ty) * logf[J, I] + tx * (1 - ty) * logf[J, I1]
-                  + (1 - tx) * ty * logf[J1, I] + tx * ty * logf[J1, I1])
+    if a.friction_from:
+        # an inversion's MAP point: its friction, and a joint inversion's stiffness of the shelves, at this mesh's nodes
+        m.array[:] = st.parameter_from_run(a.friction_from, pb, xy[:, :2], comm)
+        if a.measure and not a.start_from:
+            # the shallow-ice state of --measure wants a friction at every node of the grid, the shelves' too:
+            # the run's friction alone, carried under the shelves (where its parameter is their stiffness)
+            import types
+            J, I = np.nonzero(grid.node_used)
+            logf = np.zeros(grid.node_used.shape)          # 0 where no ice: weighted 0, and NaN * 0 is NaN
+            logf[J, I] = st.parameter_from_run(a.friction_from, types.SimpleNamespace(shelf_rheology=False),
+                                               np.column_stack((grid.xn[I], grid.yn[J])), comm)
+    else:
+        # the friction of the driving stress at the nodes of the grid, between them (a refined mesh) interpolated in its log
+        logf = np.log(grid.driving_stress_friction())
+        fx, fy = (xy[:, 0] - grid.xn[0]) / grid.h, (xy[:, 1] - grid.yn[0]) / grid.h
+        I, J = np.floor(fx + 1e-9).astype(int), np.floor(fy + 1e-9).astype(int)
+        tx, ty = np.clip(fx - I, 0.0, 1.0), np.clip(fy - J, 0.0, 1.0)
+        I1, J1 = I + (tx > 1e-9), J + (ty > 1e-9)
+        tx, ty = np.where(tx > 1e-9, tx, 0.0), np.where(ty > 1e-9, ty, 0.0)
+        m.array[:] = ((1 - tx) * (1 - ty) * logf[J, I] + tx * (1 - ty) * logf[J, I1]
+                      + (1 - tx) * ty * logf[J1, I] + tx * ty * logf[J1, I1])
     if not np.all(np.isfinite(m.array)):
         raise RuntimeError("the friction is not defined at a node of the footprint")
+    def coarse_parameter(pbx):
+        # a coarse level's parameter, made as the fine one's at its own nodes
+        mc, xyc = pbx.Vm.vector(), pbx.Vm.coordinates()
+        if a.friction_from:
+            mc.array[:] = st.parameter_from_run(a.friction_from, pbx, xyc[:, :2], comm)
+        else:
+            lf = np.log(grid.driving_stress_friction())
+            fx, fy = (xyc[:, 0] - grid.xn[0]) / grid.h, (xyc[:, 1] - grid.yn[0]) / grid.h
+            I, J = np.floor(fx + 1e-9).astype(int), np.floor(fy + 1e-9).astype(int)
+            tx, ty = np.clip(fx - I, 0.0, 1.0), np.clip(fy - J, 0.0, 1.0)
+            I1, J1 = I + (tx > 1e-9), J + (ty > 1e-9)
+            tx, ty = np.where(tx > 1e-9, tx, 0.0), np.where(ty > 1e-9, ty, 0.0)
+            mc.array[:] = ((1 - tx) * (1 - ty) * lf[J, I] + tx * (1 - ty) * lf[J, I1]
+                           + (1 - tx) * ty * lf[J1, I] + tx * ty * lf[J1, I1])
+        if not np.all(np.isfinite(mc.array)):
+            raise RuntimeError("the coarse level's friction is not defined at a node of its footprint")
+        return pbx.to_bed(mc)
+
+    if pbc is not None:
+        pb.solver.set_coarse_parameter(coarse_parameter(pbc))
+        if pbcc is not None:
+            pb.solver.Sc.set_coarse_parameter(coarse_parameter(pbcc))
     x = [pb.generate_state(), m, pb.generate_state()]
     if a.steps:
         m3 = pb.to_bed(m)
@@ -438,8 +807,12 @@ def main(argv=None):
                 tv = mfem.Vector(n)
                 carry[k].GetTrueDofs(tv)
                 got[k] = np.array(tv.GetDataArray())
-            off = max(float(np.abs(got["x2"].reshape(3, -1).T - X2).max()) if X2.size else 0.0,
-                      float(np.abs(got["x1"] - X1[:, 2]).max()) if X1.size else 0.0)
+            # (the vertices put on a finer grid's base and surface, --fine-cell, moved in height after the
+            # refinement carried the positions: the nodes are matched by their columns then)
+            moved = pb.fine_grid is not None
+            k2 = 2 if moved else 3
+            off = max(float(np.abs(got["x2"].reshape(3, -1).T[:, :k2] - X2[:, :k2]).max()) if X2.size else 0.0,
+                      0.0 if moved else float(np.abs(got["x1"] - X1[:, 2]).max()) if X1.size else 0.0)
             if comm.allreduce(off, op=MPI.MAX) > 1e-8:
                 raise RuntimeError("the refined spaces are not numbered as the problem's (%.1e km apart)" % off)
             u0.array[:], p0.array[:] = got["u"], got["p"]
@@ -491,8 +864,10 @@ def main(argv=None):
         return 0
     t_fwd = pb.last_forward["seconds"] if a.checkpoint else time.time() - t0
     flux = pb.mass_flux(x[STATE])
+    qoi = {r: pb.qoi(x[STATE], r) for r in pb.qoi_names()}
     rec = dict(args=vars(a), sizes=sz, unknowns=unknowns, grid_km=grid.h, setup_s=t_setup, forward_s=t_fwd,
-               forward=pb.last_forward, counters=dict(pb.counters), mass_flux_gt_a=flux)
+               forward=pb.last_forward, counters=dict(pb.counters), mass_flux_gt_a=flux, qoi_gt_a=qoi,
+               fine_geometry=getattr(pb, "fine_geometry", None))
     # what an earlier job of the same run already measured (the derivatives, one at a time)
     prev = comm.bcast(json.load(open(a.out)) if rank0 and a.out and a.checkpoint and os.path.exists(a.out) else {})
     for k in ("linearization_s", "gradient_s", "gradient_norm", "gradient_krylov", "hessian_action_s",
@@ -536,6 +911,10 @@ def main(argv=None):
         % (t_fwd, pb.last_forward["newton"], pb.last_forward["stages"], pb.counters["solves"], pb.counters["assemble_s"],
            pb.counters["factor_s"], pb.counters["solve_s"], 1e3 * sp, flux,
            pb.last_forward["residual_norm"] / pb.last_forward["loads_norm"]))
+    if pb.has_shelves:
+        say("forward: discharge of the grounded ice %.0f Gt/a (East Antarctica %.0f, Totten Glacier %.1f), %.0f of it across "
+            "the grounding line into the shelves; calving through the shelves' fronts %.0f Gt/a; into the ocean in all %.0f Gt/a"
+            % (qoi["discharge_all"], qoi["discharge_east"], qoi["discharge_totten"], qoi["gl_all"], qoi["calving_all"], flux))
     write(rec)
 
     def late():
@@ -544,6 +923,15 @@ def main(argv=None):
 
     def krylov(n):
         return [int(i) for i in getattr(pb.solver, "iterations", [])[-n:]]
+
+    def time_left():
+        # seconds before the solver's deadline (--time-budget), on rank 0's clock: every rank takes the same branch
+        end = getattr(pb.solver, "deadline", None) if a.time_budget else None
+        return float("inf") if end is None else comm.bcast(end - time.time() if comm.rank == 0 else None, root=0)
+
+    def finished():
+        # whether the last linear solve got to its tolerance (a solve past the deadline returns what it has)
+        return not getattr(pb.solver, "timed_out", False)
 
     if not a.no_derivatives and not ("gradient_s" in rec and ("hessian_action_s" in rec or a.gradient_only)) and not late():
         # the Jacobian at the solution and its factorization (or the preconditioner's)
@@ -554,21 +942,27 @@ def main(argv=None):
         rec["linearization_s"] = time.time() - t0
         say("derivatives: the Jacobian at the solution and its %s, %.1f s"
             % ("factorization" if a.solver == "cudss" else "preconditioner", rec["linearization_s"]))
-        if "gradient_s" not in rec:
+        # a part counts as done (and is not done again by a later job) only if its solves got to their tolerance:
+        # one cut short by the deadline is recorded as partial, and a part is not begun without the time for it
+        if "gradient_s" not in rec and time_left() > 60.0:
             # a gradient: one adjoint solve with a misfit-like source (the surface velocity
             # against 0.9 of itself), then C^T lambda
             rhs = pb.generate_state()
             rhs.array[:pb.nv] = 0.1 * u.array
             t0 = time.time()
             pb.solveAdj(x[ADJOINT], x, rhs)
+            done = finished()
             g = pb.generate_parameter()
             pb.evalGradientParameter(x, g)
-            rec.update(gradient_s=time.time() - t0, gradient_norm=float(g.norm()), gradient_krylov=krylov(1),
-                       gradient_complete=not getattr(pb.solver, "timed_out", False))
-            say("derivatives: gradient (adjoint solve%s) %.1f s"
-                % (", %d iterations" % rec["gradient_krylov"][0] if rec["gradient_krylov"] else "", rec["gradient_s"]))
+            part = dict(s=time.time() - t0, norm=float(g.norm()), krylov=krylov(1))
+            rec.update({("gradient_%s" if done else "gradient_partial_%s") % k: v for k, v in part.items()})
+            say("derivatives: gradient (adjoint solve%s) %.1f s%s"
+                % (", %d iterations" % part["krylov"][0] if part["krylov"] else "", part["s"],
+                   "" if done else ": cut short by the deadline, not counted"))
             write(rec)
-        if "hessian_action_s" not in rec and not late() and not a.gradient_only:
+        # two incremental solves, each about as long as the adjoint one
+        need = 2.2 * rec.get("gradient_s", rec.get("gradient_partial_s", 0.0)) + 60.0
+        if "hessian_action_s" not in rec and not a.gradient_only and time_left() > need:
             # one Gauss-Newton Hessian action: C dm, two incremental solves, C^T
             t0 = time.time()
             pb.setLinearizationPoint(x, True)
@@ -579,15 +973,20 @@ def main(argv=None):
             cu.scale(-1.0)
             uh = pb.generate_state()
             pb.solveIncremental(uh, cu, False)
+            done = finished()
             lam = pb.generate_state()
             uh.scale(-1.0)
             pb.solveIncremental(lam, uh, True)
+            done = done and finished()
             hdm = pb.generate_parameter()
             pb.apply_ij(PARAMETER, ADJOINT, lam, hdm)
-            rec.update(hessian_action_s=time.time() - t0, hessian_krylov=krylov(2), hessian_inner=float(hdm.inner(dm)))
-            say("derivatives: Gauss-Newton Hessian action (two incremental solves%s) %.1f s"
-                % (", %s iterations" % " and ".join(str(i) for i in rec["hessian_krylov"]) if rec["hessian_krylov"] else "",
-                   rec["hessian_action_s"]))
+            part = dict(s=time.time() - t0, krylov=krylov(2), inner=float(hdm.inner(dm)))
+            rec.update({("hessian_action_%s" if done else "hessian_partial_%s") % k: v for k, v in part.items()})
+            say("derivatives: Gauss-Newton Hessian action (two incremental solves%s) %.1f s%s"
+                % (", %s iterations" % " and ".join(str(i) for i in part["krylov"]) if part["krylov"] else "",
+                   part["s"], "" if done else ": cut short by the deadline, not counted"))
+        elif "hessian_action_s" not in rec and not a.gradient_only:
+            say("derivatives: no Hessian action in this job (%.0f s left, about %.0f s needed)" % (time_left(), need))
         if hasattr(pb.solver, "describe"):
             rec["solver"] = pb.solver.describe()
     rec["seconds"] = time.time() - T0
@@ -611,5 +1010,11 @@ if __name__ == "__main__":
         sys.stdout.flush()
         sys.stderr.flush()
         if MPI.COMM_WORLD.size > 1:
-            MPI.COMM_WORLD.Abort(1)
+            # the rank leaves with an error, and the launcher ends the others (srun
+            # --kill-on-bad-exit, mpirun by default).  MPI_Abort did not end a run under
+            # Slurm's PMIx on PACE Nexus: with every rank gone, srun (and once Slurm's step
+            # daemon) waited until the job's limit
+            if os.environ.get("ICESHEET_ABORT", "exit") == "abort":
+                MPI.COMM_WORLD.Abort(1)
+            os._exit(1)
         raise
