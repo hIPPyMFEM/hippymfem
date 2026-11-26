@@ -88,7 +88,46 @@ class Lattice:
         return np.asarray(a)[self.jj, self.ii]
 
 
-def positive_psf(lat, combs_of, s, t, rho, rho_g, white, white_products, label="", amp="white", diag=None):
+def node_mass_and_fill(lat, xy, mass=None):
+    """The nodes' masses (``mass``, or a third of the areas of the Delaunay triangles at a node) and the linear
+    interpolation from the nodes to every lattice point within their hull, as a sparse matrix ``(lattice, n)``.
+    The parameter's mesh is adapted (5 to 40 km cells), so its nodes are every 1st to 8th lattice point: an impulse
+    response read on the nodes alone is a sparse pattern whose Fourier symbol means nothing.  Divided by the masses at
+    both ends it is the Hessian's kernel density, which is filled in between."""
+    import scipy.sparse as sp
+    from scipy.spatial import Delaunay
+    from scipy.spatial import cKDTree
+    tri = Delaunay(xy)
+    n = xy.shape[0]
+    # the triangles of the mesh's own cells: a triangle that bridges a bay or a gap between two pieces of ice (an
+    # edge longer than a cell's diagonal at its corners) is left out, of the masses and of the filling alike
+    spacing = cKDTree(xy).query(xy, k=2)[0][:, 1]
+    P = xy[tri.simplices]
+    edge = np.stack([np.linalg.norm(P[:, a] - P[:, b], axis=1) for a, b in ((0, 1), (1, 2), (2, 0))], axis=1)
+    ok = edge.max(axis=1) <= 1.5 * np.sqrt(2.0) * spacing[tri.simplices].max(axis=1)
+    if mass is None:
+        area = 0.5 * np.abs((P[:, 1, 0] - P[:, 0, 0]) * (P[:, 2, 1] - P[:, 0, 1])
+                            - (P[:, 2, 0] - P[:, 0, 0]) * (P[:, 1, 1] - P[:, 0, 1]))
+        mass = np.bincount(tri.simplices[ok].ravel(), weights=np.repeat(area[ok] / 3.0, 3), minlength=n)
+        mass = np.where(mass > 0, mass, spacing ** 2)
+    ny, nx = lat.shape
+    jj, ii = np.meshgrid(np.arange(ny), np.arange(nx), indexing="ij")
+    step = float(np.median(np.diff(np.unique(xy[:, 0]))))
+    x0 = xy[:, 0].min() - lat.ii.min() * step
+    y0 = xy[:, 1].min() - lat.jj.min() * step
+    pts = np.stack([x0 + ii.ravel() * step, y0 + jj.ravel() * step], axis=1)
+    simp = tri.find_simplex(pts)
+    inside = np.nonzero((simp >= 0) & ok[np.maximum(simp, 0)])[0]
+    T = tri.transform[simp[inside]]
+    b = np.einsum("nij,nj->ni", T[:, :2], pts[inside] - T[:, 2])
+    bary = np.concatenate([b, 1.0 - b.sum(axis=1, keepdims=True)], axis=1)
+    rows = np.repeat(inside, 3)
+    F = sp.csr_matrix((bary.ravel(), (rows, tri.simplices[simp[inside]].ravel())), shape=(ny * nx, n))
+    return np.asarray(mass, dtype=np.float64), F
+
+
+def positive_psf(lat, combs_of, s, t, rho, rho_g, white, white_products, label="", amp="white", diag=None,
+                 mass=None, fill=None):
     """``H~ = W a S S^T a W`` from the products with the combs whose teeth are ``s`` nodes apart (``combs_of(c)``:
     the response to our comb ``c`` on the nodes), on the sample points every ``t``-th node.  ``white`` and
     ``white_products``: ``(n, k)`` white vectors and their products, for the amplitude ``a``.  Returns a function
@@ -98,15 +137,29 @@ def positive_psf(lat, combs_of, s, t, rho, rho_g, white, white_products, label="
         raise ValueError("the sample step %d does not divide the combs' %d" % (t, s))
     teeth = s // t
     shape = lat.shape
-    sample = psf.combs(shape, t, None, teeth)
+    # sample points at lattice nodes whose global indices are multiples of t: the coarse cells' nodes
+    sample = psf.combs(shape, t, ((-lat.J0) % t, (-lat.I0) % t), teeth)
     t0 = time.time()
+    if amp == "mass":
+        a_lat = (fill @ mass).reshape(shape)                       # the masses on the lattice, filled in between
+        a_lat[lat.jj, lat.ii] = mass
+        from scipy import ndimage as ndi
+        _, (nj, ni) = ndi.distance_transform_edt(a_lat <= 0, return_indices=True)
+        a_lat = a_lat[nj, ni]
     responses = np.zeros((teeth * teeth,) + shape, dtype=np.float32)
     for c in range(teeth * teeth):
         cj, ci = np.unravel_index(c, (teeth, teeth))
         J = sample.first[0] + t * cj + lat.J0
         I = sample.first[1] + t * ci + lat.I0
         ours = int(np.ravel_multi_index((I % s, J % s), (s, s)))
-        responses[c] = lat.to(combs_of(ours), np.float32)
+        if amp == "mass":
+            # the kernel density (over the mass where it is read), filled in between, times the lattice's mass: build()
+            # divides by the amplitude there and at the sample point
+            dens = (fill @ (combs_of(ours) / mass)).reshape(shape)
+            dens[lat.jj, lat.ii] = combs_of(ours) / mass
+            responses[c] = (dens * a_lat).astype(np.float32)
+        else:
+            responses[c] = lat.to(combs_of(ours), np.float32)
     own = [(0, shape[0]), (0, shape[1])]
     width = np.maximum(np.asarray(psf.build_width(sample, [own], rho)), max(rho, rho_g) + t)
     halo = psf.OneRankHalo(shape, tuple(int(w) for w in width))
@@ -124,6 +177,8 @@ def positive_psf(lat, combs_of, s, t, rho, rho_g, white, white_products, label="
         a = A[nj, ni]
     elif amp == "none":
         a = np.ones(shape)
+    elif amp == "mass":
+        a = a_lat
     else:
         raise ValueError("no amplitude %r" % (amp,))
     kern = psf.build(responses, sample, halo, rho, rho_g=rho_g, window=W, amplitude=a, dtype=np.float64)
@@ -254,13 +309,14 @@ def main():
     n = IJ.shape[0]
     color = np.ravel_multi_index(tuple((IJ % s).T), (s, s))
     lat = Lattice(IJ)
+    mass, fill = node_mass_and_fill(lat, xy, None if offline else np.asarray(Ms.sum(axis=1)).ravel())
     rec.put("problem", dict(parameters=int(n), floating=None if floating is None else int(floating.sum()),
                             lattice=list(lat.shape), rho=rho, rho_g=rho_g))
     say("%d parameters on a lattice of %s" % (n, lat.shape))
     # the amplitude: none (the kernels as read), or from the four white test vectors (two gave estimates off by 10x
     # where the diagonal changes by orders of magnitude between neighbours; their products are counted)
     white, white_HV = V[:, :4], HV[:, :4]
-    amps = env_list("PP_AMPS", "none,white", cast=str)
+    amps = env_list("PP_AMPS", "mass,none,white", cast=str)
     approx = rec.d.get("approx", {})
     ops = {}
 
@@ -271,10 +327,10 @@ def main():
     # 1. the positive point spread functions of H
     for t in env_list("PP_STRIDES", "8,4,2"):
       for amp in amps:
-        name = "psf%d%s" % (t, "a" if amp == "white" else "")
+        name = "psf%d%s" % (t, {"white": "a", "none": "", "mass": "m"}[amp])
         try:
             Happ, info = positive_psf(lat, lambda c: np.asarray(HM[:, c], dtype=np.float64), s, t, rho, rho_g,
-                                      white, white_HV, label=name, amp=amp)
+                                      white, white_HV, label=name, amp=amp, mass=mass, fill=fill)
         except Exception as exc:                                   # a card or a host too small for a stride
             say("%s: not built (%s)" % (name, exc))
             put(name, failed=str(exc))
@@ -309,7 +365,8 @@ def main():
             if r not in lr:
                 continue
             lam, Wr, U = lr[r]
-            name = "lowrank%d+psf%d" % (r, th)
+            hamp = os.environ.get("PP_HYBRID_AMP", "none")
+            name = "lowrank%d+psf%d%s" % (r, th, {"white": "a", "none": "", "mass": "m"}[hamp])
             if C is None:
                 import scipy.sparse as sp
                 C = sp.csr_matrix((np.ones(n), (np.arange(n), color)), shape=(n, s * s))
@@ -321,7 +378,7 @@ def main():
 
             try:
                 Pp, info = positive_psf(lat, resid, s, th, rho, rho_g, white, white_HV - HrV[:, :4], label=name,
-                                        amp="none")
+                                        amp=hamp, mass=mass, fill=fill)
             except Exception as exc:
                 say("%s: not built (%s)" % (name, exc))
                 put(name, failed=str(exc))
@@ -353,14 +410,28 @@ def main():
     keep("prior", var_prior)
     rlr = max(lr) if lr else None
 
+    wood = {}
+
     def woodbury(r):
+        """(H_r + R)^-1 X = R^-1 X - U diag(lam / (1 + lam)) U^T X, the update on the device (one copy a rank)."""
+        if r in wood:
+            return wood[r]
         lam, Wr, U = lr[r]
-        dd = lam / (1.0 + lam)
-        return lambda X: prior_ops.Rinv(X) - U @ (dd[:, None] * (U.T @ X))
+        dd = cp.asarray(lam / (1.0 + lam))
+        Ud = cp.asarray(U)
+
+        def P(X):
+            Xd = cp.asarray(np.ascontiguousarray(X))
+            return prior_ops.Rinv(X) - cp.asnumpy(Ud @ (dd[:, None] * (Ud.T @ Xd)))
+        wood[r] = P
+        return P
 
     for r in sorted(lr):
         P = woodbury(r)
         keep("lowrank%d" % r, (G * P(G)).sum(axis=0), products=2 * r)
+        if r != rlr:
+            del wood[r], P
+            cp.get_default_memory_pool().free_all_blocks()
 
     def fcg(Aop, P, B, maxit, tol, label="", every=25):
         """Flexible conjugate gradients on the columns of B at once (Polak-Ribiere), with the Lanczos-like range
@@ -405,29 +476,24 @@ def main():
                 say("fcg %s: %d iterations, residual %.2e (worst), %.1f s" % (label, it + 1, res.max(), time.time() - t0))
         import hessian_compare as hc
         rng = [hc.lanczos_range(al[c], be[c]) for c in range(k)]
-        return X, dict(iterations=[int(i) for i in its], iterations_mean=float(its.mean()),
+        return X, dict(iterations=[int(i) for i in its], iterations_mean=float(its.mean()), residual_max=float(res.max()),
                        eig_min=float(min(r_[0] for r_ in rng)), eig_max=float(max(r_[1] for r_ in rng)),
                        seconds=time.time() - t0)
 
-    inner_rtol = float(os.environ.get("PP_INNER_RTOL", "1e-6"))
-    inner_P = woodbury(2070 if 2070 in lr else rlr) if lr else prior_ops.Rinv
+    inner_rtol = float(os.environ.get("PP_INNER_RTOL", "1e-3"))
+    inner_P = woodbury(rlr) if lr else prior_ops.Rinv
 
-    def approx_solve(Ha, tol, maxit=2000):
-        """(Ha + R)^-1 by flexible CG, the low rank's posterior as its preconditioner."""
+    def approx_solve(Ha, tol, maxit=1500):
+        """(Ha + R)^-1 by flexible CG, the largest low rank's posterior as its preconditioner."""
         def solve(B):
             X, info = fcg(lambda Y: Ha(Y) + prior_ops.R(Y), inner_P, B, maxit, tol, every=0)
             solve.its.append(info.get("iterations_mean"))
+            solve.res.append(info.get("residual_max"))
             return X
-        solve.its = []
+        solve.its, solve.res = [], []
         return solve
 
-    for name, Ha in ops.items():
-        sol = approx_solve(Ha, 1e-8)
-        Y = sol(G)
-        keep(name, (G * Y).sum(axis=0), products=approx[name]["products"], inner_iterations=sol.its[-1])
-        say("posterior %s: prediction std %s" % (name, {q: round(v, 2) for q, v in post[name]["std"].items()}))
-
-    # the true H's: conjugate gradients with the true Hessian, the low rank's posterior as preconditioner
+    # the true H's first: conjugate gradients with the true Hessian, the largest low rank's posterior as preconditioner
     if "true" not in post:
         Pbest = woodbury(rlr) if lr else prior_ops.Rinv
         p0 = nprod[0]
@@ -435,6 +501,15 @@ def main():
                       label="true")
         keep("true", (G * Y).sum(axis=0), products=nprod[0] - p0, cg=info)
     say("posterior true: prediction std %s" % ({q: round(v, 2) for q, v in post["true"]["std"].items()},))
+    for name, Ha in ops.items():
+        if name in post:
+            continue
+        sol = approx_solve(Ha, float(os.environ.get("PP_QOI_RTOL", "1e-6")))
+        Y = sol(G)
+        keep(name, (G * Y).sum(axis=0), products=approx[name]["products"], inner_iterations=sol.its[-1],
+             inner_residual=sol.res[-1])
+        say("posterior %s (inner %s its, residual %.1e): prediction std %s"
+            % (name, sol.its[-1], sol.res[-1], {q: round(v, 2) for q, v in post[name]["std"].items()}))
     tr = post["true"]["std"]
     summ = {}
     for name, p in post.items():
@@ -460,7 +535,7 @@ def main():
             if c:
                 names.append(min(c, key=lambda k: approx[k]["errors"]["energy_prior"]))
     for name in names:
-        if name in pcgs:
+        if name in pcgs or name not in ops:
             continue
         sol = approx_solve(ops[name], inner_rtol)
         p0 = nprod[0]
