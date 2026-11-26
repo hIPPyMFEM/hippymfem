@@ -1,0 +1,29 @@
+{
+ "done": true,
+ "note": "the parameter of out/cala5n2, one nudging step (tools/calibrate.py) toward the observed speed of the forward solve /storage/scratch/pchen402/hippymfem_runs/anim/cache/surface_hd64b_sB.npz",
+ "calibrated_from": "out/cala5n2",
+ "report": {
+  "friction": {
+   "nodes": 86700,
+   "data_nodes": 194402,
+   "moved": 0,
+   "data_log_ratio_median": -0.013933096562073876,
+   "step_mean": 0.0,
+   "step_abs_max": 0.0,
+   "at_max_step": 0,
+   "from_base_abs_max": 0.0,
+   "at_max_total": 0
+  },
+  "shelf_stiffness": {
+   "nodes": 54533,
+   "data_nodes": 214250,
+   "moved": 54051,
+   "data_log_ratio_median": 0.11094431561200473,
+   "step_mean": 0.06718602708153187,
+   "step_abs_max": 0.7,
+   "at_max_step": 131,
+   "from_base_abs_max": 2.0,
+   "at_max_total": 71
+  }
+ }
+}
