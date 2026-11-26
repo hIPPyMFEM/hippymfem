@@ -259,6 +259,18 @@ def _node_rank(comm=None):
     return rank if known else local_rank(comm)
 
 
+def _on_rocm(d):
+    """Whether the JAX device ``d`` is an AMD card (ROCm): its platform's name where JAX gives one, else the
+    backend's version string."""
+    p = str(getattr(d, "platform", "")).lower()
+    if p in ("rocm", "cuda", "cpu"):
+        return p == "rocm"
+    try:
+        return "rocm" in str(d.client.platform_version).lower()
+    except Exception:
+        return False
+
+
 def device():
     """The device element kernels run on.
 
@@ -1212,6 +1224,12 @@ class GroupKernel:
         # *first* chunk is planned, and XLA's peak for a chunk exceeds the largest
         # single buffer in it, so a half overshoots.
         n = int(0.33 * free / max(per_elem, 1))
+        if _on_rocm(d):
+            # An element matrix of the whole element is (sum of nd)^2 numbers, and a chunk's output past 2^31 of
+            # them made XLA's kernels address memory they do not own on an MI355X (ROCM_ERROR_ILLEGAL_ADDRESS in the
+            # first pass, 688 784 hexahedra of second order at 81 x 81: a 36 GB buffer; Lux, 2026-11-20), where a
+            # card of 64 GB never gave a chunk that large.  AMD cards only: elsewhere the chunks are as before.
+            n = min(n, (2 ** 31 - 1) // max(sum(self.nd) ** 2, 1))
         n = max(256, min(n, ne))
         if remember:
             self._chunk[(d, weight)] = n

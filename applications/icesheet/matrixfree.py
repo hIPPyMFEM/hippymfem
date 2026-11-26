@@ -98,6 +98,33 @@ def _jax(a):
     return jnp.from_dlpack(a)
 
 
+_LINCOMB = {}
+
+
+def _lincomb(c, M):
+    """``c @ M`` for the rows of ``M`` (``(k, n)``): CuPy's product everywhere but on AMD cards, where it is one
+    thread an entry.  hipBLAS's gemv (CuPy's ``c @ M`` under HIP) gave every entry wrong on an MI355X once the rows
+    held more than 4 GiB with an odd length (36 900 001 x 20 doubles; Lux, 2026-11-20).  On CUDA the product is the
+    one it always was, bit for bit.  NumPy arrays go to ``@``."""
+    if isinstance(M, np.ndarray):
+        return np.asarray(c) @ M
+    import cupy as cp
+
+    if not cp.cuda.runtime.is_hip:
+        return cp.asarray(c) @ M
+    M = cp.ascontiguousarray(M)
+    k, n = M.shape
+    c = cp.asarray(c, dtype=M.dtype).reshape(k)
+    if M.dtype not in _LINCOMB:
+        _LINCOMB[M.dtype] = cp.ElementwiseKernel(
+            "raw T c, raw T M, int32 k, int64 n", "T y",
+            "T s = 0; for (int j = 0; j < k; ++j) s += c[j] * M[(long long)j * n + i]; y = s;",
+            "lincomb_rows")
+    y = cp.empty(n, dtype=M.dtype)
+    _LINCOMB[M.dtype](c, M, np.int32(k), np.int64(n), y)
+    return y
+
+
 @jax.jit
 def _scatter(y, idx, vals):
     return y.at[idx.reshape(-1)].add(vals.reshape(-1))
@@ -1336,7 +1363,7 @@ class ColumnStokes:
                     # MPI's own reduction, on a buffer: mpi4py's allreduce pickles the array and
                     # sends it up and down a tree of the ranks, rank by rank
                     comm.Allreduce(cp.asnumpy(self.dots(Vb[:k + 1], w)), h)
-                    w -= cp.asarray(h) @ Vb[:k + 1]
+                    w -= _lincomb(h, Vb[:k + 1])
                     H[:k + 1, k] += h
                 H[k + 1, k] = np.sqrt(self.dot(w, w))
                 Vb[k + 1] = w / H[k + 1, k]
@@ -1354,7 +1381,7 @@ class ColumnStokes:
                     self._diag_print(total, Vb, H, gvec, y, k, b, stop or k == m - 1)
                 if stop:
                     break
-            dx = cp.asarray(y) @ Zb[:k + 1]
+            dx = _lincomb(y, Zb[:k + 1])
             x += dx
             if rel <= self.rtol or late:
                 break
@@ -1399,8 +1426,8 @@ class ColumnStokes:
             if kc:
                 cr = np.empty(kc)
                 comm.Allreduce(cp.asnumpy(self.dots(C, r)), cr)
-                x += cp.asarray(cr) @ U
-                r -= cp.asarray(cr) @ C
+                x += _lincomb(cr, U)
+                r -= _lincomb(cr, C)
             beta = np.sqrt(self.dot(r, r))
             rel = beta / bnorm
             if rel <= self.rtol:
@@ -1422,9 +1449,9 @@ class ColumnStokes:
                     h = np.empty(kc + k + 1)
                     comm.Allreduce(cp.asnumpy(loc), h)
                     if kc:
-                        w -= cp.asarray(h[:kc]) @ C
+                        w -= _lincomb(h[:kc], C)
                         Bm[:, k] += h[:kc]
-                    w -= cp.asarray(h[kc:]) @ Vb[:k + 1]
+                    w -= _lincomb(h[kc:], Vb[:k + 1])
                     H[:k + 1, k] += h[kc:]
                 H[k + 1, k] = np.sqrt(self.dot(w, w))
                 Vb[k + 1] = w / H[k + 1, k]
@@ -1443,9 +1470,9 @@ class ColumnStokes:
                     break
             mk = k + 1
             # x + Z y - U B y: A (Z y - U B y) = (V H + C B) y - C B y = V H y
-            dx = cp.asarray(y) @ Zb[:mk]
+            dx = _lincomb(y, Zb[:mk])
             if kc:
-                dx -= cp.asarray(Bm[:, :mk] @ y) @ U
+                dx -= _lincomb(Bm[:, :mk] @ y, U)
             x += dx
             if rel <= self.rtol or late:
                 # the space for the next solve, from this cycle too (a cycle not twice its size gives little)
@@ -1547,7 +1574,7 @@ class ColumnStokes:
         the weighted norm; at the end of a cycle the Ritz values of the preconditioned operator."""
         cp = self.cp
         c = gvec[:k + 2] - H[:k + 2, :k + 1] @ y
-        res = cp.asarray(c) @ Vb[:k + 2]
+        res = _lincomb(c, Vb[:k + 2])
         W, nu = self._W, self.nu
         bn = np.sqrt(self.dot(b, b))
         wr, wb = W * res, W * b
@@ -1568,8 +1595,8 @@ class ColumnStokes:
             self._ritz_dumps = c_ + 1
             for i in range(min(3, k + 1)):
                 yv = np.real(Y[:, o[i]])
-                self._dump_vector(folder, "ritz%d_v%d" % (c_, i), cp.asarray(yv) @ Vb[:k + 1], float(np.real(ev[o[i]])))
-                self._dump_vector(folder, "ritz%d_z%d" % (c_, i), cp.asarray(yv) @ self._Zb[:k + 1], float(np.real(ev[o[i]])))
+                self._dump_vector(folder, "ritz%d_v%d" % (c_, i), _lincomb(yv, Vb[:k + 1]), float(np.real(ev[o[i]])))
+                self._dump_vector(folder, "ritz%d_z%d" % (c_, i), _lincomb(yv, self._Zb[:k + 1]), float(np.real(ev[o[i]])))
         if end and self.comm.rank == 0:
             ev = np.linalg.eigvals(H[:k + 1, :k + 1])
             o = np.argsort(np.abs(ev))
