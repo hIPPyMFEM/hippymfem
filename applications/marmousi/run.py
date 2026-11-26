@@ -99,6 +99,9 @@ def parse(argv=None):
     g.add_argument("--t0", type=float, default=None, help="compact: time of the peak, s (0.5 x h / 50)")
     g.add_argument("--margins", default="600,600,400",
                    help="widths of the window's taper at the two pairs of sides and at the bottom, m")
+    g.add_argument("--error-margins", default="600,600,400",
+                   help="where the speed's error is measured, the same for every --margins: the core of the "
+                        "box, the nodes at which the window with these margins is one (the paper's by default)")
     g.add_argument("--initial-smooth", type=float, default=120.0,
                    help="width of the Gaussian that makes the initial model of the true one, m")
     g.add_argument("--eps", type=float, default=0.0,
@@ -132,6 +135,10 @@ def parse(argv=None):
     g.add_argument("--psf-blur", type=float, default=None,
                    help="width of that term's Gaussian (default: a quarter of the kernels' radius, "
                         "which cuts it at four widths)")
+    g.add_argument("--psf-floor", type=float, default=0.0,
+                   help="a fraction of each sample point's largest symbol added to all of its symbol: a local "
+                        "damping that keeps the inverse of H~ + R from amplifying the wavenumbers no response "
+                        "holds (0: none)")
     g.add_argument("--psf-weights", choices=("hat", "bspline"), default="hat",
                    help="how the sample points' kernels are interpolated")
     g.add_argument("--psf-check", type=int, default=4,
@@ -210,7 +217,7 @@ def parse(argv=None):
 #: options that say how a run proceeds, not what problem it solves: the others must be the
 #: same when a run is continued
 RUN_ONLY = ("out", "stages", "layout", "time_limit", "verify_shots", "batch", "history", "psf_step",
-            "psf_rho", "psf_rho_g", "psf_teeth", "psf_filter", "psf_eta", "psf_blur", "psf_weights",
+            "psf_rho", "psf_rho_g", "psf_teeth", "psf_filter", "psf_eta", "psf_floor", "psf_blur", "psf_weights",
             "psf_check", "psf_amplitude", "psf_weight", "inner_precondition", "inner_rtol", "inner_maxit", "map_solver", "precondition",
             "tag", "max_iter", "rtol", "memory", "first_step", "max_step", "start_from", "max_backtrack", "cg_max", "lazy_gradient",
             "samples", "var_samples", "post_check", "chain_kernels", "chain_steps", "chain_s", "pcn_s")
@@ -265,6 +272,13 @@ class Run:
         self.q_ref = F.window * F.q_true
         #: what the data are made of: that, or the true offset everywhere
         self.q_data = F.q_true if args.full_truth else self.q_ref
+        #: the core of the box, where the speed's error is measured for every --margins (--error-margins)
+        import marmousi
+        from model import _numbers
+        em = _numbers(args.error_margins, 3, "--error-margins")
+        self.core = (marmousi.window(F.x[None, None, :], F.y[None, :, None], F.z[:, None, None], problem.box, em)
+                     >= 1.0 - 1e-12).astype(np.float64)
+        self.q_true = F.q_true
         self.prior = problem.prior(self.lat, self.comm, self.lmap)
         self.model = model.MarmousiModel(pool, self.prior, self.W, lazy=args.lazy_gradient)
         # the offsets a trial point of a line search may have: those whose speed the time step is
@@ -310,6 +324,14 @@ class Run:
         """``|W m - W q_true| / |W q_true|`` over the nodes: the distance of the speed from
         the true one inside the window, against that of the initial model."""
         return self.norm(self.W * self.lmap.to_lattice(m) - self.q_ref) / self.norm(self.q_ref)
+
+    def core_error(self, m):
+        """``|c - c_true| / |c0 - c_true|`` over the nodes of the core (``--error-margins``): the
+        distance of the speed from the true one where every window compared is one, against that
+        of the initial model; the true speed there is reachable for every ``--margins`` and both
+        kinds of data."""
+        return (self.norm(self.core * (self.W * self.lmap.to_lattice(m) - self.q_true))
+                / self.norm(self.core * self.q_true))
 
     def _where(self, rank):
         return (Ellipsis,) + tuple(slice(lo, hi) for lo, hi in self.lat.owned(self.lat.block(rank)))
@@ -476,7 +498,7 @@ class Run:
         more = {} if amp is None else dict(amplitude=amp)
         kern = psf.build(responses, sample, build, a.psf_rho, a.psf_rho_g, a.psf_weights,
                          filter_sigma=a.psf_filter, window=self.W if amp is None else self.W * amp,
-                         comm=self.comm if self.lat.size > 1 else None, **more)
+                         comm=self.comm if self.lat.size > 1 else None, floor=a.psf_floor, **more)
         return kern, apply
 
     def operator(self, kern, halo, eta=None):
@@ -825,7 +847,7 @@ def stage_psf(R):
     R.write(name + "_kernels.npz", g=kern.g, psf=kern.psf, first=np.array(kern.first),
             sample_first=np.array(sample.first), sample_K=np.array(sample.K), step=sample.step, box=kern.box)
     rec = dict(settings=dict(step=a.psf_step, rho=a.psf_rho, rho_g=kern.rho_g, teeth=a.psf_teeth,
-                             filter=a.psf_filter, eta=a.psf_eta, weights=a.psf_weights,
+                             filter=a.psf_filter, eta=a.psf_eta, floor=a.psf_floor, weights=a.psf_weights,
                              sample_first=list(sample.first), sample_points=list(sample.K), box=kern.box),
                combs=sample.ncomb, checks=len(vectors), smax=kern.smax)
     if a.psf_amplitude:
@@ -957,9 +979,9 @@ def _map_row(R, tag, row, g0):
     Hessian actions so far."""
     how = "step %-8.3g" % row["step"] if "step" in row else "%4d Hessian actions" % row["cg"]
     R.say("map %s: it %3d  cost %.6e  misfit %.6e  reg %.3e  |g| %.3e (%.1e of the first)  %s  model error "
-          "%.4f  %d forward solves, %.0f s"
+          "%.4f  core %.4f  %d forward solves, %.0f s"
           % (tag, row["it"], row["cost"], row["misfit"], row["reg"], row["gradient"], row["gradient"] / g0,
-             how, row["model_error"], row["forward_solves"], row["seconds"]))
+             how, row["model_error"], row.get("core_error", np.nan), row["forward_solves"], row["seconds"]))
 
 
 def _map_report(R, name, hist, x, data, t0):
@@ -973,9 +995,10 @@ def _map_report(R, name, hist, x, data, t0):
         R.say("map %s: %d of the solves with H~ + R used all %d iterations of --inner-maxit: what they "
               "returned was not the solve" % (R.args.tag, last["inner_unfinished"], R.args.inner_maxit))
     R.say("map %s: %s; %d iterations, |g| / |g0| = %.2e, misfit %.6e (%.6e at the start, %.6e at the truth), "
-          "model error %.4f; %d forward solves, %d sweeps, %.1f s in this run"
+          "model error %.4f, core %.4f (least %.4f at iteration %s); %d forward solves, %d sweeps, %.1f s in this run"
           % (R.args.tag, hist["reason"], last["it"], last["gradient"] / hist["g0"], last["misfit"],
-             first["misfit"], data["misfit_at_truth"], last["model_error"], last["forward_solves"],
+             first["misfit"], data["misfit_at_truth"], last["model_error"], last.get("core_error", np.nan),
+             hist.get("best_core_error", np.nan), hist.get("best_it", "-"), last["forward_solves"],
              last["sweeps"], time.time() - t0))
 
 
@@ -1038,7 +1061,7 @@ def map_lbfgs(R, name, hess, data, start=None):
     def record(gn):
         row = dict(it=it, cost=cost[0], misfit=cost[2], reg=cost[1], gradient=gn, step=alpha,
                    backtracks=backtracks, gamma=H0.gamma, pairs=len(op.S),
-                   model_error=R.model_error(x[PARAMETER]),
+                   model_error=R.model_error(x[PARAMETER]), core_error=R.core_error(x[PARAMETER]),
                    inner_iterations=base.get("inner_iterations", 0) + inner(),
                    inner_unfinished=base.get("inner_unfinished", 0) + H0.unfinished,
                    seconds=base.get("seconds", 0.0) + time.time() - t0,
@@ -1052,6 +1075,11 @@ def map_lbfgs(R, name, hess, data, start=None):
         R.dump(name + ".json", hist)
         R.remove("%s_it%05d.npy" % (name, it - 1))
         R.save(name + ".npy", lmap.to_lattice(x[PARAMETER]))
+        # the iterate nearest the truth in the core, for pictures and comparisons (it takes the truth to know)
+        if row["core_error"] < hist.get("best_core_error", np.inf):
+            hist.update(best_core_error=row["core_error"], best_it=it)
+            R.save(name + "_best.npy", lmap.to_lattice(x[PARAMETER]))
+            R.dump(name + ".json", hist)
         _map_row(R, a.tag, row, hist["g0"])
 
     reason = None
@@ -1183,6 +1211,7 @@ def map_newton(R, name, hess, data):
         cost = model.cost(x)
         row = dict(it=it, cg=base.get("cg", 0) + int(solver.total_cg_iter), cost=cost[0], misfit=cost[2],
                    reg=cost[1], gradient=gn, model_error=R.model_error(x[PARAMETER]),
+                   core_error=R.core_error(x[PARAMETER]),
                    inner_iterations=(base.get("inner_iterations", 0)
                                      + (hess.counts["iterations"] if hess is not None else 0)),
                    inner_unfinished=(base.get("inner_unfinished", 0)

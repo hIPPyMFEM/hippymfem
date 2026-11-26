@@ -265,6 +265,14 @@ python run.py $S --out out/small1
 B="--noise 0.05 --prior-sigma 100"
 mpirun -n 138 ../../tools/mpirun_pinned.sh python run.py $B --out out/base --stages data,verify,psf --time-limit 900
 
+# the paper's box with the true speed everywhere (the realistic setting), with the window and the damping that
+# the results recommend: margins of 200 m, the operator with a floor of 1 (48 GPUs of Lux: about 20 minutes)
+R="--full-truth --noise 0.05 --prior-sigma 100 --prior-rho 200 --float32 --cfl 0.95 --margins 200,200,200
+   --psf-step 16 --psf-rho 4 --psf-eta 0 --psf-amplitude 4 --psf-floor 1"
+mpirun -n 48 ../../tools/mpirun_pinned.sh python run.py $R --out out/real --stages data,psf
+mpirun -n 48 ../../tools/mpirun_pinned.sh python run.py $R --out out/real --stages map --precondition psf \
+    --inner-precondition levels --inner-rtol 1e-3 --max-iter 100
+
 # the small case with a tenth of the noise and a prior of 100 m/s, where the data hold the model, on 32 GPUs,
 # with the settings of the operator that the results recommend (a mask of radius 2, no low-frequency term)
 T="--size 4800,2400,2400 --h 100 --source-step 600 --receiver-step 200 --depth 50 --margins 400,400,300
@@ -475,8 +483,8 @@ a turn around the model and the pressure of one shot crossing the three planes.*
 **The paper's box** (423 936 elements of 50 m, 11 626 825 wave unknowns, 444 185
 parameters; 138 shots of 2987 steps, 2208 receivers), a shot a GPU on 138 GPUs.  A forward
 sweep of a shot takes 4.1 s and the data of all shots 11 s; the products with the comb and
-four check vectors 60 s; `(H0 u, v) = (H0 v, u)` holds to 1.0e-14.  No MAP point has been
-computed at this size.
+four check vectors 60 s; `(H0 u, v) = (H0 v, u)` holds to 1.0e-14.  Its MAP solves are those of
+the more realistic setting below.
 
 **A more realistic setting.**  The paper's box again, with the data of the true speed
 everywhere (`--full-truth`: also in the margins and the water, where the window keeps the
@@ -511,6 +519,67 @@ say little: 350 to 670 m/s root mean square between 1.5 and 2.1 km against 100 t
 plain L-BFGS.  A Gauss-Newton inverse amplifies the directions the data hardly constrain,
 and the residual that no model explains drives them; plain L-BFGS, whose steps follow the
 gradient, leaves them alone.
+
+**The window, and a damped operator** (Lux, AMD MI355X, 48 GPUs; single precision, `--cfl 0.95`).
+Two things made the realistic setting fail, and both have a remedy.
+
+The first is the window.  The paper's margins, 30 and 20 points of its section, are 600 m at
+the sides and 400 m at the bottom; across a box 2.4 km wide they leave the unknown 1.2 km of
+it, and the window is one at 30 % of the vertices, while the sources and the receivers cover
+the whole plan.  The structure of the margins then makes reflections that no reachable model
+explains, and with the paper's window the misfit stays at three times the noise level and
+L-BFGS fits what it can of the rest with structure that is not there.  With margins of 200 m
+(`--margins 200,200,200`) the misfit falls to 1.2 times the noise level in 200 iterations and
+the model's error barely rises after its least.  The error here is measured where both windows
+are one (the paper's window's core, `--error-margins`, the "core" of the record):
+`|c - c_true| / |c0 - c_true|` over those nodes.
+
+The second is the operator's inverse.  The prior's symbol is 10^8 times below the Hessian's
+where the data are strongest, so `(H~ + R)^-1` is the inverse of the point spread functions
+alone, and at the wavenumbers that no impulse response holds (a symbol's positive part is
+zero there) it amplifies whatever the gradient has by as much as the prior allows: the
+iterate fills with a checkerboard under the sea bed and with large values at depth, on
+either window.  `--psf-floor f` adds `f` times each sample point's largest symbol to all of
+it, a damping that is local, like a Levenberg-Marquardt term scaled by the Hessian's
+diagonal: no wavenumber is amplified by more than `1 / f` against the strongest.  With a
+floor of 10 the operator is almost the diagonal `W^2 a^2` alone, the scaling by the
+Hessian's local size that exploration seismology calls illumination compensation.
+
+Plain L-BFGS and the operator (`--psf-step 16 --psf-rho 4 --psf-eta 0 --psf-amplitude 4
+--inner-precondition levels --inner-rtol 1e-3`, built in 46 to 56 s, in two runs 167 s), noise
+0.05, prior 100 m/s over 200 m; the error in the core at iterations 20 and 40 and at its least:
+
+| run | it 20 | it 40 | least (iteration, seconds with the build) | 1.6 to 2 km down, m/s |
+|---|---:|---:|---|---:|
+| initial model | | | 1 | 250 |
+| the paper's window, plain | 0.516 | 0.399 | 0.371 (59, 657 s) | 90 |
+| 200 m margins, plain | 0.516 | 0.373 | 0.258 (122, 1379 s) | 68 |
+| 200 m margins, floor 0.01 | | | line search fails after 37 iterations, error 1.9 | |
+| 200 m margins, floor 0.03 | 0.477 | 0.441 | 0.306 (120, not ended) | |
+| 200 m margins, floor 0.1 | 0.311 | 0.222 | 0.202 (71, 1014 s) | 54 |
+| 200 m margins, floor 0.3 | 0.270 | 0.190 | 0.168 (74, 1088 s) | |
+| 200 m margins, floor 1 | 0.267 | 0.184 | **0.158** (85, 1049 s) | 42 |
+| 200 m margins, floor 10 | 0.292 | 0.200 | 0.160 (100, not ended) | 42 |
+
+![The error in the core and the misfit of the solves against iterations and seconds](realistic_convergence.png)
+
+*`python plot_core.py OUT 3.83142e8 LABEL=FOLDER/map_TAG.json[+SECONDS] ...` (the misfit of
+the truth, which is the noise's, and the seconds of the operator's build).*
+
+The narrower window takes the error from 0.371 to 0.258, and the damped operator from 0.258
+to 0.158, with the misfit at the noise level after about 40 iterations (1.03 times it after
+60); the operator passes plain L-BFGS's least (0.258) after 22 iterations, 319 s against
+1379 s.  Most of the gain is the scaling by the Hessian's size: the floor of 10
+reaches nearly the same model, about 1.7 times later than the floor of 1 and with more
+backtracking.  The point spread functions add that factor; too little damping (0.03 and
+below) costs more than they give.  After its least the error rises slowly again (0.161
+after 100 iterations with the floor of 1), in the margins more than in the core.
+
+![The speed on the section y = 0: the truth, the initial model and four estimates](realistic_sections.png)
+
+*`python compare_maps.py OUT LABEL=FOLDER/map_TAG_best.npy[@MARGINS] ...`; the white line is
+the core.  A solve keeps its least-error iterate as `map_TAG_best.npy`, which takes the truth
+to find.*
 
 **Weak scaling of the sweeps.**  `scale.py --check --overlap-both` gives every rank the same
 block and times the three sweeps (one field forward; two fields forward, as a Hessian

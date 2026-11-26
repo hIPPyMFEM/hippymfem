@@ -472,11 +472,18 @@ def _in_batches(kernels, M, d, max_boxes, f):
     return [f(a, _put(flat[a:a + each], np.float64)) for a in range(0, flat.shape[0], each)]
 
 
-def sqrt_kernels(psf, M, rho_g, d, win_g=None, max_boxes=None):
+def sqrt_kernels(psf, M, rho_g, d, win_g=None, max_boxes=None, floor=0.0):
     """Kernels ``g_k`` with ``g_k * g_k`` the even, positive part of ``p_k``: the symbol rows
     of the impulse responses on a box of ``M``, their real positive part, the square root,
     back, cut to the radius ``rho_g`` with the window ``win_g``.  Returns them (host) and the
     largest square-root symbol, the unit of the low-frequency term.
+
+    ``floor``: a fraction of each row's largest value added to the whole row before the square
+    root, ``s_k + floor max s_k``: a damping of the operator's inverse that is local, like a
+    Levenberg-Marquardt term scaled by the Hessian's diagonal.  Where the positive part of a
+    symbol is zero or nearly so (wavenumbers outside the band, which no response holds) the
+    inverse of ``H~ + R`` is otherwise that of the prior alone, which a prior much weaker than
+    the data makes larger than the Hessian's own by orders of magnitude.
 
     The square root of a compact kernel's symbol is not the symbol of a compact kernel, but
     the cut costs nothing in accuracy: 3.5 % on the test Hessian with it and without it,
@@ -485,7 +492,10 @@ def sqrt_kernels(psf, M, rho_g, d, win_g=None, max_boxes=None):
     win = None if win_g is None else _put(win_g)
 
     def one(a, p):
-        root = jnp.sqrt(jnp.maximum(symbol(p, M, d), 0.0))
+        s = jnp.maximum(symbol(p, M, d), 0.0)
+        if floor:
+            s = s + floor * jnp.max(s, axis=tuple(range(s.ndim - d, s.ndim)), keepdims=True)
+        root = jnp.sqrt(s)
         return np.asarray(kernel_of(root, M, rho_g, d, win)), float(root.max())
 
     parts = _in_batches(psf, M, d, max_boxes, one)
@@ -724,7 +734,8 @@ def amplitude(halo, vectors, products, window=None, sigma=2.0, depth=None, floor
 
 
 def build(responses, sample, halo, rho, rho_g=None, weights="hat", mask="reference", filter_sigma=0.0,
-          window=None, taper="cosine", box=None, dtype=np.float64, comm=None, max_boxes=None, amplitude=None):
+          window=None, taper="cosine", box=None, dtype=np.float64, comm=None, max_boxes=None, amplitude=None,
+          floor=0.0):
     """The kernels of this rank from the combs' responses on its owned nodes.
 
     ``responses``: ``(combs, *own_shape)``, the products of ``H0`` with the combs
@@ -743,7 +754,7 @@ def build(responses, sample, halo, rho, rho_g=None, weights="hat", mask="referen
     they are read and by ``a`` at their sample point, kernels of a Hessian of unit size, and
     the operator of them wants ``W a`` for its ``window``, here and in :class:`PSFOperator`:
     ``H~ = W a S S^T a W``.  The amplitudes at the sample points of the kernels are kept as
-    the result's ``amplitude`` (None without).
+    the result's ``amplitude`` (None without).  ``floor``: the damping of :func:`sqrt_kernels`.
 
     A rank computes the kernel of every corner of its cells from its own halo array, so
     corners that several ranks share are computed by each from the same numbers and nothing
@@ -796,7 +807,7 @@ def build(responses, sample, halo, rho, rho_g=None, weights="hat", mask="referen
     if at_points is not None:
         psf = psf / at_points.reshape(at_points.shape + (1,) * d).astype(psf.dtype)
     box = _fast_length(3 * max(rho, rho_g) + 4) if box is None else int(box)
-    g, smax = sqrt_kernels(psf, box, rho_g, d, cut_window(rho_g, d, taper), max_boxes)
+    g, smax = sqrt_kernels(psf, box, rho_g, d, cut_window(rho_g, d, taper), max_boxes, floor)
     if comm is not None:
         smax = allreduce(comm, smax, op=MPI.MAX)
     corner_window = None
