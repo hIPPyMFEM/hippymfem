@@ -92,6 +92,23 @@ opts() {
     mg3l44gpu) echo "--multigrid 2 --mg-levels 3 --mg-coarse-its 4 --mg-coarsest-its 4 --mg-geometry fine --mg-collapsed 1 --mg-scale 0.7 --mg-inner 3" ;;
   esac
 }
+# 2026-11-27 the collapsed problem's BoomerAMG with hypre on the cards (MFEM's defaults there: PMIS, l1-Jacobi)
+amgvar() {
+  case $1 in
+    "") echo "" ;;
+    hmis) echo "coarsen=10" ;;
+    cheb) echo "relax=16" ;;
+    tsgs) echo "relax=11" ;;
+    agg0) echo "agg=0" ;;
+    hc) echo "coarsen=10,relax=16" ;;
+    sw2) echo "sweeps=2" ;;
+    ca) echo "relax=16,agg=0" ;;
+    cs2) echo "relax=16,sweeps=2" ;;
+    ci18) echo "relax=16,interp=18" ;;
+    l1gs) echo "relax=8" ;;
+    *) echo "mg_test.sh: unknown AMG variant $1" >&2; return 1 ;;
+  esac
+}
 for STG in ${MG_STAGES:-smoke a8}; do
   case $STG in
     smoke) MESH="--cell 20 --nz 2 --refine 1 --fine-cell 10"; N=2; RUNS=${MG_SMOKE_RUNS:-mg base}; MIN=20 ;;
@@ -115,8 +132,17 @@ for STG in ${MG_STAGES:-smoke a8}; do
   for R in $RUNS; do
     F=$S/${STG}_$R.json
     [ -f $F ] && grep -q '"solve"' $F && continue
-    echo "=== $(date +%T) $STG $R: $(opts $R)"
-    HM_DUMP_ERROR=${MG_DUMP:+$MG_DUMP/${STG}_$R} HM_DUMP_RESIDUAL=${MG_DUMP_RES:+$MG_DUMP_RES/${STG}_$R} SRUN_MIN=$MIN PER=${MG_PER:-8} launch $N python scale.py $COMMON ${MG_EXTRA:-} $MESH $(opts $R) --out $F
+    # a run named <run>_<variant>[_<variant>...]: <run>'s options with the collapsed problem's BoomerAMG changed
+    # (amgvar) on every level, or with f<variant> on the finest level only (HM_COLLAPSED_AMG_FINE, applied after)
+    B=${R%%_*}; AMGX=""; AMGF=""
+    for P in $(echo "${R#$B}" | tr '_' ' '); do
+      case $P in
+        f?*) v=$(amgvar "${P#f}") || exit 1; AMGF=${AMGF:+$AMGF,}$v ;;
+        *) v=$(amgvar "$P") || exit 1; AMGX=${AMGX:+$AMGX,}$v ;;
+      esac
+    done
+    echo "=== $(date +%T) $STG $R: $(opts $B)${AMGX:+ HM_COLLAPSED_AMG=$AMGX}${AMGF:+ HM_COLLAPSED_AMG_FINE=$AMGF}"
+    HM_COLLAPSED_AMG=$AMGX HM_COLLAPSED_AMG_FINE=$AMGF HM_DUMP_ERROR=${MG_DUMP:+$MG_DUMP/${STG}_$R} HM_DUMP_RESIDUAL=${MG_DUMP_RES:+$MG_DUMP_RES/${STG}_$R} SRUN_MIN=$MIN PER=${MG_PER:-8} launch $N python scale.py $COMMON ${MG_EXTRA:-} $MESH $(opts $B) --out $F
   done
 done
 python3 - <<'PY'

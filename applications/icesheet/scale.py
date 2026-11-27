@@ -701,6 +701,9 @@ def main(argv=None):
             pb.solver = matrixfree.ColumnStokes(pb, **kw)
         if a.tongue_boxes:
             pb.solver.set_coarse_modes(tongue_modes(pb.solver, pb, comm, a.tongue_boxes))
+        # HM_COLLAPSED_AMG_FINE: BoomerAMG settings of the finest level's collapsed problem only, over
+        # HM_COLLAPSED_AMG (matrixfree._amg_options)
+        pb.solver.amg_extra = os.environ.get("HM_COLLAPSED_AMG_FINE", "")
     else:
         pb.solver = st.BlockFGMRES(pb, rtol=a.rtol)
     pb.good_step = a.good_step

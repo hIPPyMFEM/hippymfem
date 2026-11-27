@@ -335,6 +335,36 @@ def _kernels(gk, volume):
     return out
 
 
+def _amg_options(amg, comm, extra=""):
+    """``HM_COLLAPSED_AMG="coarsen=10,relax=16"``: BoomerAMG settings of the collapsed problem over those of
+    ``_collapsed`` (a test of hypre on the cards, where MFEM's defaults are PMIS and l1-Jacobi on every level against
+    HMIS and l1-Gauss-Seidel on the host; 2026-11-27).  Keys: coarsen, relax, interp, theta, agg, sweeps.  ``extra``
+    (the finest level's ``amg_extra``, from ``HM_COLLAPSED_AMG_FINE`` in scale.py) comes after, and wins."""
+    spec = ",".join(t for t in (os.environ.get("HM_COLLAPSED_AMG", "").strip(), (extra or "").strip()) if t)
+    if not spec:
+        return
+    for item in spec.split(","):
+        k, v = (t.strip() for t in item.split("="))
+        if k == "coarsen":
+            amg.SetCoarsening(int(v))
+        elif k == "relax":
+            amg.SetRelaxType(int(v))
+        elif k == "interp":
+            amg.SetInterpolation(int(v))
+        elif k == "theta":
+            amg.SetStrengthThresh(float(v))
+        elif k == "agg":
+            amg.SetAggressiveCoarsening(int(v))
+        elif k == "sweeps":
+            amg.SetCycleNumSweeps(int(v), int(v))
+        else:
+            raise ValueError("HM_COLLAPSED_AMG: unknown key %r" % k)
+    told = _amg_options.__dict__.setdefault("told", set())
+    if comm.rank == 0 and spec not in told:
+        told.add(spec)
+        print("      collapsed problem's BoomerAMG: %s over the defaults" % spec, flush=True)
+
+
 class ColumnStokes:
     """FGMRES on the Newton system of an :class:`stokes.IceSheet`, matrix-free (see the
     module).  The problem's ``solver``: ``factorize`` takes the state the system is
@@ -899,6 +929,7 @@ class ColumnStokes:
             amg.SetPrintLevel(0)
             amg.SetSystemsOptions(nc, False)
             amg.SetAggressiveCoarsening(1)
+            _amg_options(amg, comm, getattr(self, "amg_extra", ""))
         if self.coarse_krylov == "none":
             # ``coarse_maxit`` cycles of the preconditioner alone: the same linear operator at every
             # application, which a Krylov method inside FGMRES is not
