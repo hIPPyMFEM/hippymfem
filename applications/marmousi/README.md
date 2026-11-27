@@ -271,7 +271,12 @@ R="--full-truth --noise 0.05 --prior-sigma 100 --prior-rho 200 --float32 --cfl 0
    --psf-step 16 --psf-rho 4 --psf-eta 0 --psf-amplitude 4 --psf-floor 1"
 mpirun -n 48 ../../tools/mpirun_pinned.sh python run.py $R --out out/real --stages data,psf
 mpirun -n 48 ../../tools/mpirun_pinned.sh python run.py $R --out out/real --stages map --precondition psf \
-    --inner-precondition levels --inner-rtol 1e-3 --max-iter 100
+    --inner-precondition levels --inner-rtol 1e-3 --max-iter 150 --stop-misfit 1.05 --stop-plateau 1e-3
+# its Laplace approximation, with the operator undamped, and a chain of gpCN in double precision from it
+mpirun -n 48 ../../tools/mpirun_pinned.sh python run.py $R --psf-floor 0 --out out/real --stages post \
+    --precondition psf --inner-precondition levels --var-samples 32 --samples 4 --post-check 2
+mpirun -n 48 ../../tools/mpirun_pinned.sh python run.py ${R/--float32/} --psf-floor 0 --out out/real --stages chain \
+    --precondition psf --inner-precondition levels --chain-kernels gpcn --chain-steps 50 --chain-s 0.005
 
 # the small case with a tenth of the noise and a prior of 100 m/s, where the data hold the model, on 32 GPUs,
 # with the settings of the operator that the results recommend (a mask of radius 2, no low-frequency term)
@@ -589,6 +594,58 @@ not the detail of its kernels.  A record of 6 s in the place of 4 (`--record 6`)
 after 100 iterations, still falling, at 1.5 times the cost of an iteration; its gain is between
 0.8 and 1.6 km (21.0 to 18.8 m/s at 1.2 to 1.6 km).  What is left at the bottom is the band's
 resolution of thin fast layers at 2 km, not the solver's.
+
+**When to stop, and what the posterior is worth** (the same setting and GPUs).  The least
+error takes the truth to find; a survey has only the misfit.  With the noise known, the
+misfit of the truth is expected to be half the number of data, and `--stop-misfit 1.05
+--stop-plateau 1e-3` ends a solve once its misfit is within 1.05 times that and has fallen
+by less than 0.1 % over the last 10 iterations (`--stop-window`).  Applied to the records
+of the damped solves above, it stops them within 0.5 % of their least error (floor 0.1: at
+iteration 78, 0.2026 against 0.2015; 0.3: 78, 0.1684 against 0.1680; 1: 81, 0.1583 against
+0.1581; sample points 400 m apart: 80, 0.1594 against 0.1587), and run with the floor of 1
+it stopped after 82 iterations and 961 s at 0.1582.  It does not stop what has not reached
+the noise level: plain L-BFGS ends at 3.09 and 1.22 times it on the two windows, and the
+floor of 10 is still falling after 100 iterations.
+
+The Laplace approximation at that MAP point, `N(m_MAP, (H~ + R)^-1)`, needs the operator
+without its floor (`--psf-floor 0`): the floor is a preconditioner's damping, larger than
+the Hessian, and with the floor of 1 the posterior's standard deviation in the core is
+0.20 m/s against an error of 26 m/s.  Without it (32 draws for the variance, 660 inner
+iterations a draw, 365 s):
+
+| in the core | |
+|---|---:|
+| the MAP point's error, root mean square | 25.9 m/s |
+| the posterior's standard deviation, root mean square (the prior's: 100 m/s) | 15.6 m/s |
+| nodes where the truth is within one standard deviation (68 % for a right Gaussian) | 70.1 % |
+| within two (95 %) | 89.1 % |
+| the error in standard deviations, root mean square (1) | 1.30 |
+| `x^T H x` over draws `x` against the approximation's own `x^T H~ x` (`--post-check 2`) | 2.27, 2.25 |
+
+The standard deviations are of the right size, a little small, with longer tails than a
+Gaussian's at two of them.  The operator is less than half the true Hessian along the
+draws, so the approximation is too wide in the directions the data hold; what its standard
+deviations miss is the error that the prior allows (thin layers, which a correlation length
+of 200 m does not describe), not the noise's.
+
+The chains (`--stages chain`, from the MAP point, a forward solve a step, 11 s on these GPUs)
+take the Laplace approximation as gpCN's proposal.  They need the misfit in double precision
+(drop `--float32`, which a run may change; the data on file stay as they are): in single
+precision the misfit of one point is 3.9e8 plus or minus 3 from solve to solve (it came out
+393876875.7, 878.1 and 880.4), as large as a step's change, and acceptance is noise, 38, 26
+and 46 % for the table's last three chains, in no order.  In double precision the three
+start from the same misfit (393877903.96) and acceptance follows the step, 50 steps each:
+
+| gpCN, `--chain-s` | accepted | median change of the misfit at an accepted step |
+|---|---:|---:|
+| 0.05 (the default; single precision, 200 steps) | 0 % | |
+| 0.005 | 42 % | 5.3 |
+| 0.0005 | 80 % | 0.68 |
+| 0.005 with `--psf-weight 2.27` (the operator scaled to the check) | 60 % | 4.0 |
+
+With a step of 0.005 the chain is 0.2 % of the MAP point's distance from the initial model
+away from it after 50 steps; independent draws of the posterior would take thousands of
+forward solves (about 6 hours on 48 GPUs for 2000), which these runs have not spent.
 
 **Weak scaling of the sweeps.**  `scale.py --check --overlap-both` gives every rank the same
 block and times the three sweeps (one field forward; two fields forward, as a Hessian

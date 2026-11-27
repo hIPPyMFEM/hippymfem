@@ -170,6 +170,15 @@ def parse(argv=None):
     g.add_argument("--max-iter", type=int, default=100, help="iterations in all, earlier runs' included")
     g.add_argument("--rtol", type=float, default=1e-6, help="reduction of the gradient's norm that ends it")
     g.add_argument("--memory", type=int, default=100, help="pairs L-BFGS keeps")
+    g.add_argument("--stop-misfit", type=float, default=0.0,
+                   help="lbfgs: stop once the misfit is at most this many times its expected value at the truth, "
+                        "half the number of data (the noise being known), and --stop-plateau holds (0: no such "
+                        "condition; 1.05 with --stop-plateau 1e-3 stops the realistic setting's damped solves "
+                        "within 0.5 %% of their least error)")
+    g.add_argument("--stop-plateau", type=float, default=0.0,
+                   help="lbfgs: stop once the misfit has fallen by less than this fraction over the last "
+                        "--stop-window iterations, and --stop-misfit holds (0: no such condition)")
+    g.add_argument("--stop-window", type=int, default=10, help="the iterations of --stop-plateau")
     g.add_argument("--first-step", type=float, default=100.0,
                    help="L-BFGS: the most its first trial step may change the speed, m/s (there is no "
                         "pair yet to take a scale from)")
@@ -197,6 +206,9 @@ def parse(argv=None):
     g.add_argument("--chain-steps", type=int, default=200, help="steps of a chain, earlier runs' included")
     g.add_argument("--chain-s", type=float, default=0.05, help="step of gpCN")
     g.add_argument("--pcn-s", type=float, default=0.004, help="step of pCN")
+    g.add_argument("--chain-label", default="",
+                   help="appended to the names of a chain's files, to keep chains of other settings (a step, "
+                        "--psf-weight) beside each other")
     g = p.add_argument_group("run")
     g.add_argument("--out", default="out/run", help="the folder of the run")
     g.add_argument("--stages", default="data,psf,map,post", help="of " + ", ".join(STAGES) + ", with commas")
@@ -215,12 +227,15 @@ def parse(argv=None):
 
 
 #: options that say how a run proceeds, not what problem it solves: the others must be the
-#: same when a run is continued
-RUN_ONLY = ("out", "stages", "layout", "time_limit", "verify_shots", "batch", "history", "psf_step",
+#: same when a run is continued.  (--float32 among them: the data on file are numbers once made, and a
+#: chain needs misfits in double precision where a MAP solve does not: in single precision the misfit of
+#: one point of the paper's box comes out 3.9e8 +- 3 from run to run, as large as what a step of gpCN
+#: changes it by.)
+RUN_ONLY = ("out", "stages", "float32", "layout", "time_limit", "verify_shots", "batch", "history", "psf_step",
             "psf_rho", "psf_rho_g", "psf_teeth", "psf_filter", "psf_eta", "psf_floor", "psf_blur", "psf_weights",
             "psf_check", "psf_amplitude", "psf_weight", "inner_precondition", "inner_rtol", "inner_maxit", "map_solver", "precondition",
-            "tag", "max_iter", "rtol", "memory", "first_step", "max_step", "start_from", "max_backtrack", "cg_max", "lazy_gradient",
-            "samples", "var_samples", "post_check", "chain_kernels", "chain_steps", "chain_s", "pcn_s")
+            "tag", "max_iter", "rtol", "memory", "stop_misfit", "stop_plateau", "stop_window", "first_step", "max_step", "start_from", "max_backtrack", "cg_max", "lazy_gradient",
+            "samples", "var_samples", "post_check", "chain_kernels", "chain_steps", "chain_s", "pcn_s", "chain_label")
 
 
 class Scaled:
@@ -422,7 +437,8 @@ class Run:
         key = "s%dr%dt%d" % (a.psf_step, a.psf_rho, a.psf_teeth)
         key += "f%g" % a.psf_filter if a.psf_filter else ""
         # (the comb products do not depend on the amplitude, but the operator's files and the
-        # histories that name them do: a folder keeps both side by side)
+        # histories that name them do: a folder keeps both side by side; the floor changes neither
+        # the products nor the amplitude, and the stage post keeps its records apart by it)
         return key + ("a%g" % a.psf_amplitude if a.psf_amplitude else "")
 
     def sample_points(self):
@@ -967,6 +983,25 @@ def stage_map(R, data):
     return map_newton(R, name, hess, data)
 
 
+def _settled(a, hist, data):
+    """Whether an L-BFGS solve stops for its misfit (``--stop-misfit``, ``--stop-plateau``): it is
+    within ``--stop-misfit`` times half the number of data, the expected misfit of the truth
+    when the noise is known, and it fell by less than ``--stop-plateau`` of itself over the
+    last ``--stop-window`` iterations.  A condition at 0 is left out; with both at 0 nothing
+    stops here.  Neither asks for the truth: the stopping point of a field survey."""
+    if not (a.stop_misfit or a.stop_plateau):
+        return False
+    rows = hist["iterations"]
+    last = rows[-1]
+    if a.stop_misfit and last["misfit"] > a.stop_misfit * 0.5 * data["samples"]:
+        return False
+    if a.stop_plateau:
+        before = [r for r in rows if r["it"] == last["it"] - a.stop_window]
+        if not before or before[0]["misfit"] - last["misfit"] > a.stop_plateau * before[0]["misfit"]:
+            return False
+    return True
+
+
 def _ended(hist, max_iter):
     """Whether a solve on file is one to read: it ended, and not for want of iterations that
     this run would give it."""
@@ -1123,6 +1158,8 @@ def map_lbfgs(R, name, hess, data, start=None):
             reason = "the gradient fell by --rtol"
         elif it >= a.max_iter:
             reason = "the iterations of --max-iter ran out"
+        elif it > 0 and _settled(a, hist, data):
+            reason = "the misfit settled (--stop-misfit, --stop-plateau)"
         elif made and R.out_of_time():
             R.stopped = True
             R.say("map %s: stopped at the time limit after %d iterations" % (a.tag, it))
@@ -1267,11 +1304,13 @@ def stage_post(R):
     import model as model_module
 
     a, model, prior, lmap = R.args, R.model, R.prior, R.lmap
-    tag, name = a.tag, "post_" + a.tag
+    # (a floor makes the operator a preconditioner, larger than the Hessian: its Laplace approximation is
+    # kept apart from the undamped one's)
+    tag, name = a.tag, "post_" + a.tag + ("_fl%g" % a.psf_floor if a.psf_floor else "")
     if not R.have("map_%s.npy" % tag):
         raise SystemExit("marmousi: the stage post needs the MAP point of --tag %s in %s" % (tag, a.out))
     n, keep = max(a.samples, a.var_samples, a.post_check), max(a.samples, a.post_check)
-    asked = dict(tag=tag, psf=R.psf_key(), eta=a.psf_eta, samples=keep, variance_samples=n,
+    asked = dict(tag=tag, psf=R.psf_key(), eta=a.psf_eta, floor=a.psf_floor, samples=keep, variance_samples=n,
                  checked=a.post_check, iteration=R.read("map_%s.json" % tag)["iterations"][-1]["it"])
     if R.have(name + ".json"):
         rec = R.read(name + ".json")
@@ -1323,6 +1362,24 @@ def stage_post(R):
     R.say("post: %d draws, %.0f iterations a solve; root mean square of the standard deviation where the "
           "window is one: prior %.2f m/s, posterior %.2f m/s; least ratio of the two at a node %.2f"
           % (n, its, rec["std_prior"], rec["std_post"], rec["std_ratio_least"]))
+    # the truth being known (a synthetic survey): how often the posterior's standard deviations about the
+    # MAP point hold the true speed in the core of the box (--error-margins), 68 and 95 % for a Gaussian
+    # that is right, and the root mean square of the error in units of them (1 for one that is right)
+    core = R.core > 0.5
+    nc = R.total(np.count_nonzero(core))
+    if nc:
+        e = (R.W * lmap.to_lattice(m) - R.q_true)[core]
+        z = e / np.maximum((R.W * std[1])[core], 1e-30)
+        rec.update(core_nodes=nc, core_error_rms=float(np.sqrt(R.total(np.sum(e ** 2)) / nc)),
+                   core_std_rms=float(np.sqrt(R.total(np.sum((R.W * std[1])[core] ** 2)) / nc)),
+                   coverage_1sigma=R.total(np.count_nonzero(np.abs(z) <= 1.0)) / nc,
+                   coverage_2sigma=R.total(np.count_nonzero(np.abs(z) <= 2.0)) / nc,
+                   z_rms=float(np.sqrt(R.total(np.sum(z ** 2)) / nc)))
+        R.say("post: in the core, the MAP point's error %.2f m/s and the posterior's standard deviation %.2f m/s "
+              "(root mean squares); the truth within one standard deviation at %.1f %% of the nodes, within two "
+              "at %.1f %% (68 and 95 for a Gaussian that is right); the error in standard deviations %.2f (1)"
+              % (rec["core_error_rms"], rec["core_std_rms"], 100 * rec["coverage_1sigma"],
+                 100 * rec["coverage_2sigma"], rec["z_rms"]))
     if a.post_check:
         xs = [draws[1, i] for i in range(a.post_check)]
         acc = R.products(name + "_check", m, [R.W * v for v in xs], "post")
@@ -1375,7 +1432,7 @@ def stage_chain(R):
     for number, kind in enumerate(k for k in a.chain_kernels.split(",") if k):
         if kind not in ("gpcn", "pcn"):
             raise SystemExit("marmousi: no chain %r: gpcn, pcn" % kind)
-        name = "chain_%s_%s" % (tag, kind)
+        name = "chain_%s_%s%s" % (tag, kind, a.chain_label)
         kernel = hm.gpCNKernel(model, post) if kind == "gpcn" else hm.pCNKernel(model)
         kernel.parameters["s"] = a.chain_s if kind == "gpcn" else a.pcn_s
         cur, prop = hm.SampleStruct(kernel), hm.SampleStruct(kernel)
