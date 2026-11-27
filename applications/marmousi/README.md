@@ -291,6 +291,8 @@ mpirun -n 32 ../../tools/mpirun_pinned.sh python run.py $T --out out/t --stages 
 # in perspective, a turn around it and the shot as animations (NumPy, Matplotlib and Pillow)
 python movies.py record out/movie
 python movies.py draw out/movie
+# the realistic run's MAP point and draws of its Laplace approximation in perspective (after its stage post)
+python posterior3d.py out/pictures out/real --tag psf
 
 # the box cut into the ranks' blocks in the place of the shots shared out
 mpirun -n 8 ../../tools/mpirun_pinned.sh python run.py $S --out out/blocks --layout decomposed --stages data,verify,psf
@@ -627,6 +629,22 @@ Gaussian's at two of them.  The operator is less than half the true Hessian alon
 draws, so the approximation is too wide in the directions the data hold; what its standard
 deviations miss is the error that the prior allows (thin layers, which a correlation length
 of 200 m does not describe), not the noise's.
+
+![The true speed, the MAP point and a draw of the Laplace approximation; the MAP point's error and two draws less the MAP point; the posterior standard deviation, the error's size and both by depth, in perspective](posterior3d.png)
+
+*`python posterior3d.py OUT FOLDER --tag TAG` (NumPy and Matplotlib; `--animate` adds a turning
+animation of draws).  The part of the box where the 200 m window is one, on the section y = 0,
+the section across it at x = 4.6 km and the map 1.2 km down.*
+
+The draws are rough: the prior's own samples on this lattice are close to white (two
+neighbours correlate by 0.17; `prior.coefficients` says why), and the data take out the
+smoother part of them, so neighbours in the posterior's draws correlate by -0.38.  What the
+data leave open is a checkerboard on the scale of the lattice, 6 m/s at 0.6 km and 31 m/s at
+2.1 km down; its speed cannot be told from the MAP point's on the speed's scale.  By depth,
+the error and the standard deviation agree to about 1.1 km (11.1 and 12.6 m/s); below it the
+error grows faster, 30 against 16 m/s at 1.5 km and 67 against 29 m/s at 2 km.  The deep
+error is the thin fast layers' smoothing, which the prior's draws are not like, and it is
+there that the approximation is too sure.
 
 The chains (`--stages chain`, from the MAP point, a forward solve a step, 11 s on these GPUs)
 take the Laplace approximation as gpCN's proposal.  They need the misfit in double precision
