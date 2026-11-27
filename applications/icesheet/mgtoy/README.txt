@@ -18,3 +18,10 @@ Result (8 layers, beta 1, GMRES to 1e-8, h/H = 1, 1/2, 1/4, 1/8, 1/16):
               bed) over flat, random and zigzag beds.  Results in rough_results.txt: roughness is not the cause;
               the coarse level's current preconditioner applied once grows the coarse residual on slippery beds;
               more levels (current method only on the coarsest, h/H >= 1/2) restore near-flat counts.
+- nexus_build_pymfem_cuda_mixedint.sh (+ nexus_thrust_compat.h, nexus_verify_pymfem_cuda.py), 2026-11-26: the Nexus
+              build of PyMFEM with MFEM and hypre on CUDA 13 (sm_120) and 64-bit hypre indices, as run there (it sources
+              ~/hippymfem_nexus/env.sh).  hypre 2.32 needs C++17 and the Thrust functions that CUDA 13 dropped
+              (nexus_thrust_compat.h).  The test driver's base3gpu and mg3l44gpu runs use it (HM_CUDAHYPRE=1
+              HIPPYMFEM_HYPRE_DEVICE=1).  At 2 km on 8 cards hypre on the cards took the same or fewer iterations as on
+              the host and the collapsed AMG 0.15 s an iteration instead of 0.75: mg3l44 7/10/14 iterations to
+              1e-6/1e-7/1e-8 at 7.5 s each (host AMG 8/11/16 at 8.5 s).

@@ -11,7 +11,8 @@ S=out/mg_test; mkdir -p $S
 # hypre_omp (below) has 64-bit global indices: only the mixedint PyMFEM matches it (submit with HM_MIXEDINT=1; without
 # it the spaces' vectors crash in hypre once the global sizes pass a rank's 32-bit view, seen at --refine 2, 2026-11-25)
 case "$HM_ENV" in *mixedint*) ;; *) echo "mg_test.sh: submit with HM_MIXEDINT=1 (HM_ENV is $HM_ENV)"; exit 1 ;; esac
-export LD_LIBRARY_PATH=$HOME/hippymfem_nexus/hypre_omp/lib64:$LD_LIBRARY_PATH
+# the threaded host hypre, except with HM_CUDAHYPRE=1, whose own hypre runs on the cards
+[ "${HM_CUDAHYPRE:-0}" = 1 ] || export LD_LIBRARY_PATH=$HOME/hippymfem_nexus/hypre_omp/lib64:$LD_LIBRARY_PATH
 export OMP_NUM_THREADS=${SLURM_CPUS_PER_TASK:-8} OMP_PROC_BIND=close OMP_PLACES=cores OMP_WAIT_POLICY=passive
 export HIPPYMFEM_GPU_MEM_FRACTION=${MG_JAX:-0.30} NUMPY_MADVISE_HUGEPAGE=0
 COMMON="--grid bedmap3 --solver columns --forcing --coarse amg --coarse-frame bed --coarse-krylov none --coarse-maxit 2 --restart 50 --deflate 0 --penalty lumped --penalty-normals node --friction-from out/cala5n3 --eps-strain 1e-3 --no-derivatives --measure --krylov-count --krylov-its 1 --repeats 1 --probe range --rtol 1e-6"
@@ -86,6 +87,9 @@ opts() {
     # the coarsest solved by FGMRES(4) as well (13298: the 1 km plateau gone, 14 its to 1e-7), without and with deflation
     mg3l44) echo "--multigrid 2 --mg-levels 3 --mg-coarse-its 4 --mg-coarsest-its 4 --mg-geometry fine --mg-collapsed 1 --mg-scale 0.7 --mg-inner 3" ;;
     mg3l44f4) echo "--multigrid 2 --mg-levels 3 --mg-coarse-its 4 --mg-coarsest-its 4 --mg-geometry fine --mg-collapsed 1 --mg-scale 0.7 --mg-inner 3 --deflate 4" ;;
+    # 2026-11-26 hypre on the cards (submit with HM_CUDAHYPRE=1 HIPPYMFEM_HYPRE_DEVICE=1): the same runs, new names
+    base3gpu) echo "--multigrid 0" ;;
+    mg3l44gpu) echo "--multigrid 2 --mg-levels 3 --mg-coarse-its 4 --mg-coarsest-its 4 --mg-geometry fine --mg-collapsed 1 --mg-scale 0.7 --mg-inner 3" ;;
   esac
 }
 for STG in ${MG_STAGES:-smoke a8}; do
