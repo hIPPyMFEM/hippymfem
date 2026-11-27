@@ -139,6 +139,12 @@ def measure(pb, u, p_, m3, a, rec, write, say):
     clock("residual_first", lambda: pb.residual(u, p_, m3))
     ru, rp = clock("residual", lambda: pb.residual(u, p_, m3), n=R)
     rec["residual_norm"] = float(np.sqrt(ru.inner(ru) + rp.inner(rp)))
+    if os.environ.get("HM_DUMP_R0"):
+        # this rank's part of the residual, to compare two runs entry by entry (the same ranks give the same partition)
+        os.makedirs(os.environ["HM_DUMP_R0"], exist_ok=True)
+        host = lambda a: a.get() if hasattr(a, "get") else np.asarray(a)
+        np.savez(os.path.join(os.environ["HM_DUMP_R0"], "r0_%05d.npz" % comm.rank),
+                 ru=host(ru.array), rp=host(rp.array))
     save()
     say("measure at %s (residual %.6e): %s; %s" % (rec["state"], rec["residual_norm"], told("residual_first"), told("residual")))
     # the right-hand side of the linear solves: a misfit-like source (the velocity against 0.9 of

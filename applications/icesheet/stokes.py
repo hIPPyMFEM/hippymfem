@@ -262,6 +262,18 @@ def parameter_from_run(folder, pb, xy, comm):
 FACE_DOFS = os.environ.get("ICESHEET_FACE_DOFS", "0") == "1"
 
 
+
+def _host_copy(v, write=False):
+    """Make MFEM's host copy of ``v`` the valid one before NumPy reads it (``GetDataArray`` is a view of that copy, of
+    which MFEM's memory manager knows nothing), and before NumPy writes it (``write``: MFEM then takes it as the
+    copy that changed).  With MFEM on a device (``HIPPYMFEM_HYPRE_DEVICE=1``) ``Assign``, ``ParallelAssemble`` and
+    ``Distribute`` run on the card and leave the host copy stale: the bed's node normals were then summed from stale
+    values, wrong at a tenth of the velocity's rows on four ranks (2026-11-26).  Without a device both calls do
+    nothing."""
+    f = getattr(v, "HostReadWrite" if write else "HostRead", None)
+    if f is not None:
+        f()
+
 class FaceTable:
     """A boundary group's dof table (``BoundarySpaceTables``) restricted to the dofs whose
     shape functions do not vanish at its quadrature points (the face's own nodes), as
@@ -1454,6 +1466,7 @@ class IceSheet(PDEProblem):
         fes = self.Vv.fes
         gf = mfem.ParGridFunction(fes)
         gf.Assign(0.0)
+        _host_copy(gf, write=True)
         acc = gf.GetDataArray()
         picks = []
         for g, t in zip(batches.groups, batches.tables(self.Vv)):
@@ -1472,6 +1485,7 @@ class IceSheet(PDEProblem):
             picks.append((bed, vd))
         tv = gf.ParallelAssemble()                                # the sums over the ranks (P^T)
         gf.Distribute(tv)
+        _host_copy(gf)
         acc = gf.GetDataArray()
         turn = 0.0
         for g, p in zip(batches.groups, picks):
@@ -1504,6 +1518,7 @@ class IceSheet(PDEProblem):
         nodal = get_boundary_batches(self.mesh, nodal_rule(self.order), attrs, self.comm, space=self.Vv)
         gf = mfem.ParGridFunction(self.Vv.fes)
         gf.Assign(0.0)
+        _host_copy(gf, write=True)
         acc = gf.GetDataArray()
         for g, t in zip(nodal.groups, nodal.tables(self.Vv)):
             if g.ne == 0:
@@ -1519,6 +1534,7 @@ class IceSheet(PDEProblem):
                 np.add.at(acc, vd[..., k][bed], wn[..., k][bed])
         tv = gf.ParallelAssemble()                                # the sums over the ranks (P^T)
         gf.Distribute(tv)
+        _host_copy(gf)
         unit = np.array(gf.GetDataArray(), copy=True).reshape(3, -1)   # ordered by nodes: the x, y, z blocks
         nrm = np.sqrt((unit * unit).sum(axis=0))
         unit = (unit / np.where(nrm > 0.0, nrm, 1.0)).ravel()

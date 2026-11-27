@@ -694,10 +694,10 @@ class ColumnStokes:
         import cupyx
 
         cp, pb, cu = self.cp, self.pb, self.cu
-        if self.deflate:
-            # a solve with deflation leaves CuPy's pool larger and in pieces that the set-up's temporaries (0.5 GB a
-            # process at 2 km) do not fit: with eight processes on a card the set-up then ran out of memory (job 7882)
-            cp.get_default_memory_pool().free_all_blocks()
+        # the solves since the last set-up leave CuPy's pool holding blocks it does not use: with deflation in
+        # pieces that the set-up's temporaries (0.5 GB a process at 2 km) do not fit (eight processes on a card ran
+        # out of memory, job 7882), and with hypre on the card 24 of its 47 GiB, which hypre cannot have (job 13729)
+        cp.get_default_memory_pool().free_all_blocks()
         u, p, m3, eps2 = state
         loc = pb._loc(u, p, m3)
         self.params = (jnp.asarray(float(eps2)),)
@@ -771,7 +771,9 @@ class ColumnStokes:
         # --- the collapsed problem
         t0 = time.time()
         if cells is not None:
-            self._collapsed(cp.asnumpy(cells))
+            cells = cp.asnumpy(cells)
+            cp.get_default_memory_pool().free_all_blocks()     # the blocks' temporaries, before hypre's matrix
+            self._collapsed(cells)
         cells = None
         t_coll = time.time() - t0
         self.times["collapsed"] += t_coll
@@ -831,6 +833,9 @@ class ColumnStokes:
         import scipy.sparse as sp
 
         comm, cu, nf = self.comm, self.cu, self.nf
+        # the last set-up's hierarchy goes first: with hypre on the card, the old and the new
+        # together ran it out of memory (2 km on 8 cards, three levels: 9 GiB of hypre's own)
+        self._coarse = self._frame = None
         tt = [time.time()]                                       # the steps' clocks (``_steps``)
         N = 3 * int(cu.starts[-1])
         rows = (cu.gcol[self.cell_cols][:, :, None] * 3 + np.arange(3)[None, None, :]).reshape(self.ncell, 3 * nf)
