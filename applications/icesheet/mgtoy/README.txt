@@ -25,3 +25,14 @@ Result (8 layers, beta 1, GMRES to 1e-8, h/H = 1, 1/2, 1/4, 1/8, 1/16):
               HIPPYMFEM_HYPRE_DEVICE=1).  At 2 km on 8 cards hypre on the cards took the same or fewer iterations as on
               the host and the collapsed AMG 0.15 s an iteration instead of 0.75: mg3l44 7/10/14 iterations to
               1e-6/1e-7/1e-8 at 7.5 s each (host AMG 8/11/16 at 8.5 s).
+- 2026-11-28, hypre on the cards at 1 km (32 GPUs, three levels): MFEM's device defaults on the collapsed problem (PMIS,
+              l1-Jacobi) took 77 iterations to 1e-6 (host AMG 11).  Chebyshev with two sweeps, now the default with
+              hypre on the cards (matrixfree._collapsed; HM_COLLAPSED_AMG overrides it): 9/12/15 iterations to
+              1e-6/1e-7/1e-8 and 40 on the velocity probe (host 11/14/17 and 45), 7.63 s an iteration (host 8.72); as
+              the host at 10 and 2 km.  mfem.ParAdd on the device leaves the bed frame's rows sorted by column, not
+              with the diagonal first (484,423 of 1,635,069 rows at 10 km): from hypre 3.1 the device multipass
+              interpolation of the aggressive levels reads a row's first entry as its diagonal (found on Lux; hypre
+              2.32 interpolates with type 7 there and is unaffected).  matrixfree._bed_frame applies I^T (A + E) I
+              with hypre on the cards (HM_DIAG_FIRST_FIX=0 leaves it out; HM_CHECK_DIAG_FIRST=<prefix> counts the
+              rows).  nexus_bt_check.py: fast_Bt's product, now without the copy of B_e^T (4.4 GB a rank at 1 km)
+              that ran a rank out of memory.  nexus_mg_test.sh: MG_OUT, and cmds/mg_runs.<job id> for a queued job.

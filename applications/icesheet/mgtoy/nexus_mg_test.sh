@@ -7,7 +7,7 @@
 # (b = 0.1 u) instead; "a16" (16 -> 8 km) and "a2" (2 -> 1 km, MG_N ranks, 32 by default) as well; with
 # HM_MEASURE_VELOCITY=1 a range-probe run solves the velocity case too, from the same set-up.  MG_N (a8, a2): ranks;
 # MG_PER: ranks a node (8; 32 puts four on a card); MG_DUMP: a folder for HM_DUMP_ERROR, one subfolder a run.  MG_RUNS: names of the runs of the a stages (base mg mgc10 mgi3 ...).
-S=out/mg_test; mkdir -p $S
+S=${MG_OUT:-out/mg_test}; mkdir -p $S     # MG_OUT: another folder, for runs whose names out/mg_test already has
 # hypre_omp (below) has 64-bit global indices: only the mixedint PyMFEM matches it (submit with HM_MIXEDINT=1; without
 # it the spaces' vectors crash in hypre once the global sizes pass a rank's 32-bit view, seen at --refine 2, 2026-11-25)
 case "$HM_ENV" in *mixedint*) ;; *) echo "mg_test.sh: submit with HM_MIXEDINT=1 (HM_ENV is $HM_ENV)"; exit 1 ;; esac
@@ -128,6 +128,9 @@ for STG in ${MG_STAGES:-smoke a8}; do
     t4) MESH="--cell 4 --nz 1 --refine 2 --fine-cell 1"; N=${MG_N:-32}; RUNS=${MG_RUNS:-mg3lm4}; MIN=${MG_MIN:-80}
         export HIPPYMFEM_GPU_MEM_FRACTION=${MG_JAX:-0.40} ;;
   esac
+  # a queued job's runs can be changed without losing its place: cmds/mg_runs.<job id> holds them
+  RF=$HOME/hippymfem_nexus/cmds/mg_runs.${SLURM_JOB_ID:-none}
+  [ -f "$RF" ] && RUNS=$(cat "$RF") && echo "mg_test.sh: runs from $RF: $RUNS"
   case $STG in *v) MESH="$MESH --probe velocity" ;; esac
   for R in $RUNS; do
     F=$S/${STG}_$R.json

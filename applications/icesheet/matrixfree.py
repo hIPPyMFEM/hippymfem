@@ -335,6 +335,10 @@ def _kernels(gk, volume):
     return out
 
 
+# matrices that HM_CHECK_DIAG_FIRST has printed in this run (ColumnStokes._diag_first)
+_DIAG_CHECKS = [0]
+
+
 def _amg_options(amg, comm, extra=""):
     """``HM_COLLAPSED_AMG="coarsen=10,relax=16"``: BoomerAMG settings of the collapsed problem over those of
     ``_collapsed`` (a test of hypre on the cards, where MFEM's defaults are PMIS and l1-Jacobi on every level against
@@ -929,6 +933,14 @@ class ColumnStokes:
             amg.SetPrintLevel(0)
             amg.SetSystemsOptions(nc, False)
             amg.SetAggressiveCoarsening(1)
+            if hm.config.hypre_device:
+                # hypre on the cards: Chebyshev, two sweeps, for MFEM's l1-Jacobi on the device (HMIS
+                # and l1-Gauss-Seidel are the host's).  At 1 km on 32 GPUs, three levels: 9/12/15 FGMRES
+                # iterations to 1e-6/7/8 and 40 on the velocity probe (host AMG 11/14/17, 45; l1-Jacobi
+                # 77 to 1e-6), 7.63 s an iteration (host 8.72); as the host at 10 and 2 km (jobs 14055,
+                # 14165).  HM_COLLAPSED_AMG overrides it.
+                amg.SetRelaxType(16)
+                amg.SetCycleNumSweeps(2, 2)
             _amg_options(amg, comm, getattr(self, "amg_extra", ""))
         if self.coarse_krylov == "none":
             # ``coarse_maxit`` cycles of the preconditioner alone: the same linear operator at every
@@ -1005,10 +1017,60 @@ class ColumnStokes:
         Eh = scipy_to_hypre(sp.csr_matrix((e, (np.arange(n), lo + np.arange(n))), shape=A.shape))
         tt.append(time.time())
         out = take_ownership(mfem.ParAdd(At, Eh))
+        if os.environ.get("HM_CHECK_DIAG_FIRST"):
+            self._diag_first(At, "bed frame P^T A P (RAP)")
+            self._diag_first(out, "bed frame P^T A P + E (ParAdd)")
+        # hypre's ParCSR add on the device (2.32 and 3.2.0) leaves the rows of the diagonal block
+        # sorted by column, where hypre keeps each row's diagonal entry first and its device kernels
+        # rely on it (BoomerAMG's multipass interpolation on the aggressive levels reads a row's
+        # first entry as its diagonal): 484,423 of 1,635,069 rows at 10 km (job 14457; found on
+        # Lux).  A triple product with the identity, I^T (A + E) I, brings the diagonal first again,
+        # as the device RAP does.  HM_DIAG_FIRST_FIX=0 leaves it out.
+        if hm.config.hypre_device and os.environ.get("HM_DIAG_FIRST_FIX", "1") != "0":
+            Ih = scipy_to_hypre(sp.csr_matrix((np.ones(n), (np.arange(n), lo + np.arange(n))), shape=A.shape))
+            out = take_ownership(mfem.RAP(out, Ih))
+            if os.environ.get("HM_CHECK_DIAG_FIRST"):
+                self._diag_first(out, "bed frame I^T (P^T A P + E) I (the fix)")
         tt.append(time.time())
         self._bf_tt = tt
         self.frame_columns = self.comm.allreduce(int(rot.sum()))
         return out, P
+
+    def _diag_first(self, M, what):
+        """With ``HM_CHECK_DIAG_FIRST=<path prefix>``: how many of ``M``'s rows hold their diagonal
+        entry first in hypre's diagonal block, which hypre's device kernels assume (BoomerAMG's
+        multipass interpolation on aggressive levels reads a row's first entry as its diagonal).
+        Lux found hypre 3.2.0's device ParCSR add (mfem.ParAdd) leaves the rows sorted by column
+        instead.  ``M`` printed in hypre's IJ form (each row's diagonal-block entries first, in
+        storage order), read back and removed; the first nine matrices of the run only (the first
+        set-up's levels: printing them is slow)."""
+        k = _DIAG_CHECKS[0]
+        if k >= 9:
+            return
+        _DIAG_CHECKS[0] = k + 1
+        prefix = "%s_%d" % (os.environ["HM_CHECK_DIAG_FIRST"], k)
+        if self.comm.rank == 0:
+            os.makedirs(os.path.dirname(prefix) or ".", exist_ok=True)
+        self.comm.Barrier()
+        M.Print(prefix)
+        name = "%s.%05d" % (prefix, self.comm.rank)
+        rows = first = present = 0
+        with open(name) as f:
+            f.readline()                      # the rows' and columns' ranges
+            prev, seen = None, False
+            for line in f:
+                t = line.split(None, 2)
+                r, c = int(t[0]), int(t[1])
+                if r != prev:
+                    present += seen
+                    rows, first, prev, seen = rows + 1, first + (r == c), r, False
+                seen = seen or r == c
+            present += seen
+        os.remove(name)
+        tot = self.comm.allreduce(np.array([rows, first, present], dtype=np.int64))
+        if self.comm.rank == 0:
+            print("      %s: %d of %d rows have the diagonal first in hypre's storage (%d hold a diagonal entry)"
+                  % (what, tot[1], tot[0], tot[2]), flush=True)
 
     def _steps(self, what, tt, names):
         """With ``verbose``: the seconds of every step between the clocks ``tt`` on the
