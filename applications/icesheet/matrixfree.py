@@ -1187,8 +1187,10 @@ class ColumnStokes:
         cp, cu = self.cp, self.cu
         tail = xp.shape[1:]
         xe = self._local_p(xp)[self.ep_c].astype(cp.float32)
-        ye = cp.matmul(self.Be.transpose(0, 2, 1), xe.reshape(xe.shape[:2] + (-1,)))
-        ye = ye.reshape(xe.shape[:1] + (-1,) + tail).astype(cp.float64)
+        # (x^T B_e)^T, not B_e^T x: matmul makes a transposed operand contiguous first, and that copy of B_e is
+        # the size of B_e itself (4.4 GB a rank at 1 km on 32 GPUs; job 14055 ran out of device memory on it)
+        ye = cp.matmul(xe.reshape(xe.shape[:2] + (-1,)).transpose(0, 2, 1), self.Be).transpose(0, 2, 1)
+        ye = ye.reshape(xe.shape[:1] + (-1,) + tail).astype(cp.float64, order="C")
         a = cp.zeros((cu.ncl * cu.L * 3,) + tail)
         cupyx.scatter_add(a, self.eu_c, ye)
         return cu.reduce(a.reshape((cu.ncl, cu.L, 3) + tail))[:cu.nco].reshape((-1,) + tail)

@@ -112,8 +112,10 @@ def measure(pb, u, p_, m3, a, rec, write, say):
 
     def save():
         ms, pool = device().memory_stats() or {}, cp.get_default_memory_pool()
+        free, total = cp.cuda.runtime.memGetInfo()     # the card as a whole: JAX, CuPy, hypre and the contexts
         for k, v in (("jax", ms.get("bytes_in_use", 0)), ("jax_peak", ms.get("peak_bytes_in_use", 0)),
                      ("jax_limit", ms.get("bytes_limit", 0)), ("cupy", pool.used_bytes()), ("cupy_pool", pool.total_bytes()),
+                     ("device_used", total - free), ("device_total", total),
                      ("cupy_setup", S.pool_peak), ("host_peak", 1024 * resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)):
             mine["memory_gib", k] = v / 2.0 ** 30
         # MPI's own reductions, on buffers
@@ -309,8 +311,9 @@ def measure(pb, u, p_, m3, a, rec, write, say):
     save()
     d = rec["memory_gib"]
     say("measure: memory of a rank at the most, GiB: JAX %.2f of %.2f it may take, CuPy %.2f in a set-up and %.2f in its "
-        "pool now, host %.2f" % (d["jax_peak"]["max"], d["jax_limit"]["max"], d["cupy_setup"]["max"], d["cupy_pool"]["max"],
-                                 d["host_peak"]["max"]))
+        "pool now, the card %.2f used of %.2f, host %.2f"
+        % (d["jax_peak"]["max"], d["jax_limit"]["max"], d["cupy_setup"]["max"], d["cupy_pool"]["max"],
+           d["device_used"]["max"], d["device_total"]["max"], d["host_peak"]["max"]))
 
 
 def tongue_modes(S, pb, comm, boxes):
