@@ -163,6 +163,9 @@ class TwoLevelStokes(matrixfree.ColumnStokes):
         #: applied once grows the coarse residual on slippery beds once its own cells are narrower than the ice is thick)
         self.Sc = coarse_solver if coarse_solver is not None else matrixfree.ColumnStokes(coarse_problem, **ckw)
         self.Sc.verbose = False
+        # all of a coarse level's work serves this level's preconditioner: its products may be in single precision
+        # (matrixfree.PREC_F32), its own Krylov method's as well
+        self.Sc._low_always = True
         self.levels = 1 + getattr(self.Sc, "levels", 1)
         g = problem.columns.grid
         self.label = "%g km" % (g.h / 2 ** problem.refine)
@@ -216,7 +219,10 @@ class TwoLevelStokes(matrixfree.ColumnStokes):
 
     # ------------------------------------------------------------ transfers
     def _transfers(self):
-        import cupyx.scipy.sparse as csp
+        if getattr(self.cp, "IS_HOST", False):
+            import scipy.sparse as csp
+        else:
+            import cupyx.scipy.sparse as csp
 
         cp, Sc = self.cp, self.Sc
         cf, cc, qf, qc = self.cu, Sc.cu, self.cq, Sc.cq
@@ -501,10 +507,11 @@ class TwoLevelStokes(matrixfree.ColumnStokes):
         for _ in range(self.nu_mg):
             z = self._smooth_step(r, z)
         if self.fine_collapsed:
-            res = r - self.apply(z)
+            res = self._coarse_residual(lambda: r - self.apply(z))
             z = z.copy()
             z[:self.nu] += self.coarse(res[:self.nu])
-        cz = self._mask_floating(self.prolong(self._coarse_solve(self.restrict(self._mask_floating(r - self.apply(z))))))
+        res = self._coarse_residual(lambda: r - self.apply(z))
+        cz = self._mask_floating(self.prolong(self._coarse_solve(self.restrict(self._mask_floating(res)))))
         if not self.coarse_pressure:
             cz[self.nu:] = 0.0
         z = z + cz

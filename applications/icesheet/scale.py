@@ -209,6 +209,17 @@ def measure(pb, u, p_, m3, a, rec, write, say):
     clock("setup_first", setup, parts)
     save()
     say("measure: " + told("setup_first", parts))
+    if os.environ.get("HM_PROFILE"):
+        # where a product, an exchange and a collapsed solve spend their time, and the other routes of the last two
+        # (matrixfree.ColumnStokes.profile); HM_PROFILE_NSYS: under nsys, the profile alone is captured
+        if os.environ.get("HM_PROFILE_NSYS"):
+            cp.cuda.profiler.start()
+        rec["profile"] = S.profile(b, say)
+        if os.environ.get("HM_PROFILE_NSYS"):
+            cp.cuda.profiler.stop()
+        write(rec)
+        if os.environ.get("HM_PROFILE_EXIT"):
+            return
     xstar = None
     if a.probe == "range":
         # a right-hand side in the operator's range with a known solution: b = J x*, x* the velocity source above
@@ -374,6 +385,9 @@ def main(argv=None):
     p.add_argument("--forcing", action="store_true",
                    help="columns: the tolerance of each Newton step's linear solve between 1e-2 and --rtol, as the "
                         "residual's fall allows")
+    p.add_argument("--rtol-loose", type=float, default=1e-2,
+                   help="columns with --forcing: the loosest tolerance of a Newton step's linear solve (2026-11-29: the "
+                        "coupled multigrid reaches 1e-2 in a step or two but its Newton steps then take more)")
     p.add_argument("--restart", type=int, default=40, help="columns: Krylov vectors before a restart")
     p.add_argument("--sweeps", type=int, default=1,
                    help="columns: Chebyshev steps of the solves on the columns before and after the collapsed problem "
@@ -394,6 +408,9 @@ def main(argv=None):
                    help="the rule of the penalties on the bed and the land margins: the faces' Gauss rule, or (lumped) "
                         "the rule at their nodes, with which the penalty stays within a column (what the matrix-free "
                         "solver's solves on the columns and its Schur complement take exactly)")
+    p.add_argument("--gamma", type=float, default=1e6,
+                   help="the impermeability penalty of the bed (stokes.IceSheet gamma; a test of how the "
+                        "locking by face normals depends on it, 2026-11-29)")
     p.add_argument("--penalty-normals", choices=("face", "node"), default="face",
                    help="the normal of u . n = 0 on the bed: each face's own (the faces of different slopes at a "
                         "cell's corner lock the ice there) or one a node, the mean of its faces' (stokes.IceSheet."
@@ -556,6 +573,46 @@ def main(argv=None):
     def rank_file(folder):
         return os.path.join(folder, "state_r%04d_of%04d.npz" % (comm.rank, comm.size))
 
+    def saved_files(folder):
+        # the files of the run that saved the solution in folder, whatever its ranks
+        import glob
+        return sorted(glob.glob(os.path.join(folder, "state_r*_of*.npz")))
+
+    def read_state(folder, X2, X1):
+        """The solution saved in ``folder`` for this rank, whose nodes are ``X2`` (velocity) and
+        ``X1`` (pressure): the rank's own file when the run that saved it had as many ranks;
+        else, from every file of that run, the nodes of this rank's columns (each rank of
+        either run owns whole columns, and the files hold every node once; 2026-11-29)."""
+        if os.path.exists(rank_file(folder)):
+            return np.load(rank_file(folder))
+        files = saved_files(folder)
+        if not files:
+            raise SystemExit("no solution saved in %s" % folder)
+
+        def keys(X):
+            # a column by its horizontal position (km, to 0.1 m as column_interpolate)
+            ix = np.rint(X[:, 0] * 1e4).astype(np.int64) + (1 << 26)
+            iy = np.rint(X[:, 1] * 1e4).astype(np.int64) + (1 << 26)
+            return (ix << 27) + iy
+
+        mine2, mine1 = np.unique(keys(X2)), np.unique(keys(X1))
+        got = {"X2": [], "u": [], "X1": [], "p": []}
+        for f in files:
+            with np.load(f) as z:
+                m2, m1 = np.isin(keys(z["X2"]), mine2), np.isin(keys(z["X1"]), mine1)
+                got["X2"].append(z["X2"][m2])
+                got["u"].append(z["u"][:, m2])
+                got["X1"].append(z["X1"][m1])
+                got["p"].append(z["p"][m1])
+                meta = {k: z[k] for k in ("nz", "res", "refine", "unknowns") if k in z.files}
+        out = {k: np.concatenate(v, axis=1 if k == "u" else 0) for k, v in got.items()}
+        if out["X2"].shape[0] != X2.shape[0] or out["X1"].shape[0] != X1.shape[0]:
+            raise RuntimeError("the solution in %s does not hold this rank's nodes (%d of %d, %d of %d)"
+                               % (folder, out["X2"].shape[0], X2.shape[0], out["X1"].shape[0], X1.shape[0]))
+        out.update(meta)
+        say("read the solution of %d ranks in %s onto %d" % (len(files), folder, comm.size))
+        return out
+
     carry = {}
 
     def through_refinement(mesh, step):
@@ -565,12 +622,12 @@ def main(argv=None):
         import mfem.par as mfem
 
         if step == 0:
-            z = np.load(rank_file(a.start_from))
-            carry["nz"] = int(z["nz"])
             fec2, fec1 = mfem.H1_FECollection(2, 3), mfem.H1_FECollection(1, 3)
             fu = mfem.ParFiniteElementSpace(mesh, fec2, 3, mfem.Ordering.byNODES)
             fp = mfem.ParFiniteElementSpace(mesh, fec1)
             X2, X1 = hm.FunctionSpace.H1(mesh, 2).coordinates(), hm.FunctionSpace.H1(mesh, 1).coordinates()
+            z = read_state(a.start_from, X2, X1)
+            carry["nz"] = int(z["nz"])
             fields = {"u": (fu, column_interpolate(z["X2"], z["u"], X2, 2).ravel()), "x2": (fu, X2.T.ravel()),
                       "p": (fp, column_interpolate(z["X1"], z["p"][None], X1, 1)[0]), "x1": (fp, X1[:, 2].copy())}
             for k, (fes, vals) in fields.items():
@@ -592,7 +649,8 @@ def main(argv=None):
     resumed = comm.bcast(bool(a.start_from and a.checkpoint and os.path.exists(os.path.join(a.checkpoint, "forward.json")))
                          if rank0 else None)
     if a.start_from and not resumed:
-        with np.load(rank_file(a.start_from)) as z:
+        with np.load(rank_file(a.start_from) if os.path.exists(rank_file(a.start_from))
+                     else (saved_files(a.start_from) or [rank_file(a.start_from)])[0]) as z:
             saved_refine = comm.bcast(int(z["refine"]) if "refine" in z.files else 0 if rank0 else None)
         if saved_refine not in (0, a.refine):
             raise SystemExit("the solution in %s is on a mesh refined %d times, this one %d" % (a.start_from, saved_refine, a.refine))
@@ -622,7 +680,7 @@ def main(argv=None):
         cap = was.get("friction_cap") or None
     pb = st.IceSheet(cols, comm, refine=a.refine, solver=None, verbose=rank0, fine_grid=fine, shelf_rheology=joint,
                      partition="columns" if a.solver in ("dd", "columns") else "metis",
-                     on_mesh=through_refinement if carried else None, penalty=a.penalty, friction_cap=cap,
+                     on_mesh=through_refinement if carried else None, penalty=a.penalty, gamma=a.gamma, friction_cap=cap,
                      penalty_normals=a.penalty_normals, eps_strain=a.eps_strain)
     if a.newton_rtol:
         pb.forward_rtol = a.newton_rtol
@@ -639,7 +697,7 @@ def main(argv=None):
             fine_c = an.load_grid("bedmap3", int(round(2 * grid.h / 2 ** (a.refine - 1))), comm=comm) \
                 if a.fine_cell and a.refine > 1 else None
         pbc = st.IceSheet(cols, comm, refine=a.refine - 1, solver=None, verbose=False, fine_grid=fine_c,
-                          shelf_rheology=joint, partition="columns", penalty=a.penalty, friction_cap=cap,
+                          shelf_rheology=joint, partition="columns", penalty=a.penalty, gamma=a.gamma, friction_cap=cap,
                           penalty_normals=a.penalty_normals, eps_strain=a.eps_strain,
                           fine_geometry_always=a.mg_geometry == "fine" and fine_c is not None)
         szc = pbc.summary()
@@ -649,7 +707,7 @@ def main(argv=None):
     pbcc = None
     if a.multigrid and a.mg_levels == 3:
         pbcc = st.IceSheet(cols, comm, refine=a.refine - 2, solver=None, verbose=False, fine_grid=fine_c,
-                           shelf_rheology=joint, partition="columns", penalty=a.penalty, friction_cap=cap,
+                           shelf_rheology=joint, partition="columns", penalty=a.penalty, gamma=a.gamma, friction_cap=cap,
                            penalty_normals=a.penalty_normals, eps_strain=a.eps_strain,
                            fine_geometry_always=a.mg_geometry == "fine" and fine_c is not None)
         szcc = pbcc.summary()
@@ -673,7 +731,7 @@ def main(argv=None):
         pb.solver = gpu_direct.CuDSSDirect(comm, precision=a.factors)
     elif a.solver == "columns":
         import matrixfree
-        kw = dict(rtol=a.rtol, forcing=a.forcing, restart=a.restart, coarse_maxit=a.coarse_maxit,
+        kw = dict(rtol=a.rtol, forcing=a.forcing, rtol_loose=a.rtol_loose, restart=a.restart, coarse_maxit=a.coarse_maxit,
                   coarse_rtol=a.coarse_rtol, schur_every=a.schur_every, sweeps=a.sweeps,
                   smooth_range=a.smooth_range, coarse=a.coarse, wait=a.measure,
                   coarse_krylov=a.coarse_krylov, coarse_frame=a.coarse_frame, augment=a.augment,
@@ -818,6 +876,10 @@ def main(argv=None):
             for k, n in (("u", pb.nv), ("x2", pb.nv), ("p", pb.np), ("x1", pb.np)):
                 tv = mfem.Vector(n)
                 carry[k].GetTrueDofs(tv)
+                # with MFEM on the GPUs (HIPPYMFEM_HYPRE_DEVICE=1) the refinement's transfer and GetTrueDofs run
+                # there and leave the host copy stale: make it valid before NumPy reads it (2026-11-29: without
+                # this the 1 km runs from a 2 km solution stopped at the check below, 1e3 km apart)
+                getattr(tv, "HostRead", lambda: None)()
                 got[k] = np.array(tv.GetDataArray())
             # (the vertices put on a finer grid's base and surface, --fine-cell, moved in height after the
             # refinement carried the positions: the nodes are matched by their columns then)
@@ -831,7 +893,7 @@ def main(argv=None):
             nz0 = carry["nz"]
             carry.clear()
         else:
-            z = np.load(rank_file(a.start_from))
+            z = read_state(a.start_from, X2, X1)
             u0.array.reshape(3, -1)[:] = column_interpolate(z["X2"], z["u"], X2, pb.order)
             p0.array[:] = column_interpolate(z["X1"], z["p"][None], X1, 1)[0]
             nz0 = int(z["nz"]) * 2 ** saved_refine

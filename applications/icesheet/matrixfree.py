@@ -130,6 +130,143 @@ def _scatter(y, idx, vals):
     return y.at[idx.reshape(-1)].add(vals.reshape(-1))
 
 
+#: The solver on CPUs alone (``HM_CPU=1``): NumPy in CuPy's place (:mod:`hostcupy`), with JAX's kernels on the CPU
+#: (``HIPPYMFEM_DEVICE=cpu``) and hypre on the host.
+HOST = os.environ.get("HM_CPU", "0") not in ("", "0")
+
+
+def _array_module():
+    """CuPy, or on CPUs alone (:data:`HOST`) the module that gives NumPy CuPy's interface."""
+    if HOST:
+        import hostcupy
+
+        return hostcupy
+    import cupy
+
+    return cupy
+
+
+def _scatter_add(cp, a, idx, v):
+    """``a[idx] += v`` with repeated indices added up, on the card or the host."""
+    if getattr(cp, "IS_HOST", False):
+        cp.scatter_add(a, idx, v)
+    else:
+        import cupyx
+
+        cupyx.scatter_add(a, idx, v)
+
+
+#: How the columns' rims travel between ranks (``HM_EXCHANGE``): "host", every neighbour's rim through host memory
+#: on its own (a gather, a copy down and one up, a scatter each); "packed", all neighbours at once through pinned
+#: host memory (one gather, one copy each way, one scatter); "mpi", MPI on the cards' own memory (a CUDA-aware MPI);
+#: "nccl", NCCL's point-to-point calls.  The last two never leave the card where the libraries can avoid it.
+EXCHANGE = os.environ.get("HM_EXCHANGE", "host").lower()
+_NCCL = {}
+#: The preconditioner's products with the Jacobian in single precision (``HM_PREC_F32=1``,
+#: :meth:`ColumnStokes._low`); the outer Krylov method's stay in double precision.
+PREC_F32 = os.environ.get("HM_PREC_F32", "0") not in ("", "0")
+#: With :data:`PREC_F32`, the residuals handed to the coarse corrections in single precision too (the default); ``HM_PREC_F32_COARSE=0``
+#: keeps them in double (:meth:`ColumnStokes._coarse_residual`).
+F32_COARSE = os.environ.get("HM_PREC_F32_COARSE", "1") not in ("", "0")
+
+
+def _to32(z):
+    """A float64 array as float32; anything else as it is."""
+    return z.astype(jnp.float32) if getattr(z, "dtype", None) == jnp.float64 else z
+
+
+_LOW_FN = {}
+
+
+#: Each element's velocity, of the state and of the direction, less its mean before it goes to single precision
+#: (``HM_PREC_F32_CENTER``, on by default).  The volume's Jacobian sees the velocity only through its gradient, so the
+#: result is the same; but a fast, slowly varying velocity (the shelves: km/a, and differences of m/a between nodes)
+#: keeps in single precision too few digits of the differences that make its strain rate.  Uncentred, the velocity
+#: probe at 1 km took 58 iterations instead of 40 (job 14692).
+CENTER_F32 = os.environ.get("HM_PREC_F32_CENTER", "1") not in ("", "0")
+
+
+def _center(v):
+    """Each element's ``(ne, 3 * nd)`` component-major velocity less its mean, component by component."""
+    w = v.reshape(v.shape[0], 3, -1)
+    return (w - w.mean(axis=2, keepdims=True)).reshape(v.shape)
+
+
+def _low_fn(fn, nvel=0):
+    """The element kernel ``fn`` on its chunk's arguments in single precision: one compiled call that converts them
+    and computes, so that no single-precision copy of the geometry or the state is kept (copies made once ran JAX's
+    budget out at the first compile, jobs 14649 and 14652).  With :data:`CENTER_F32` the state's velocity (the first
+    slot of the element dofs, the call's first argument) and the first ``nvel`` directions after it are centred first
+    (:func:`_center`), in double precision."""
+    key = (fn, nvel, CENTER_F32)
+    f = _LOW_FN.get(key)
+    if f is None:
+        if CENTER_F32:
+            def g(dofs, *rest):
+                dofs = (_center(dofs[0]),) + tuple(dofs[1:])
+                rest = tuple(_center(r) if k < nvel else r for k, r in enumerate(rest))
+                return fn(*jax.tree_util.tree_map(_to32, (dofs,) + rest))
+        else:
+            def g(*s):
+                return fn(*jax.tree_util.tree_map(_to32, s))
+        f = _LOW_FN[key] = jax.jit(g)
+    return f
+
+
+#: The set-up's element matrices of the volume in single precision (``HM_SETUP_F32=1``): the blocks of the columns
+#: and the collapsed problem are the preconditioner's alone.  The boundary kernels' (the bed's penalty) stay in double.
+#: DOES NOT WORK (2026-11-29): the element matrices' step took half the time (11.7 s against 22.3 s a set-up at 2 km),
+#: but the column preconditioner did not converge (300 iterations, 7.7e-4 at 1e-6; job 14709, velocity not centred):
+#: the collapsed problem sums each column's matrices, and their depth-constant parts nearly cancel, so the rounding
+#: of single precision is most of what is left.  Kept for the record; leave it off.
+SETUP_F32 = os.environ.get("HM_SETUP_F32", "0") not in ("", "0")
+
+
+class _LowBlockFn:
+    """A library kernel's element-matrix function in single precision (:func:`_low_fn` of its raw form), with the
+    attributes :meth:`hippymfem.fem.kernel.GroupKernel.in_chunks` reads."""
+
+    def __init__(self, fn):
+        self._raw = _low_fn(getattr(fn, "_raw", fn), 0)         # (the state's velocity centred: CENTER_F32)
+        self._weight = getattr(fn, "_weight", 1)
+
+    def __call__(self, *args):
+        return self._raw(*args)
+
+
+def _element_matrix_chunks(kernel, i, j, loc, params, low=False):
+    """``kernel.element_matrix_chunks(i, j, loc, params)``; with ``low``, the kernel in single precision on every
+    chunk (the same loop, hippymfem.fem.kernel.QuadratureKernel.element_matrix_chunks, with :class:`_LowBlockFn`)."""
+    if not low:
+        yield from kernel.element_matrix_chunks(i, j, loc, params=params)
+        return
+    from hippymfem.fem.kernel import _params, _result
+
+    pr = _params(params)
+    for g, gk in enumerate(kernel.group_kernels):
+        dofs = gk.gather(loc)
+        fn = _LowBlockFn(gk._block_fn(i, j, None))
+        for a, bnd, out in gk.in_chunks(fn, dofs, gk.mapped(streaming=True), pr):
+            yield g, a, bnd, gk.tables[i].transform_dual_matrix(_result(out), gk.tables[j], elements=(a, bnd))
+
+
+#: The collapsed problem's vectors kept on the card when hypre runs there (``HM_COARSE_DEVICE=1``,
+#: :meth:`ColumnStokes._coarse_on_card`); otherwise they go through host memory, as always.
+_COARSE_DEVICE = os.environ.get("HM_COARSE_DEVICE", "0") not in ("", "0")
+
+
+def _nccl_comm(comm):
+    """One NCCL communicator over the ranks of ``comm``, made once (collective the first time)."""
+    key = comm.py2f() if hasattr(comm, "py2f") else id(comm)
+    if key not in _NCCL:
+        from cupy.cuda import nccl
+
+        uid = nccl.get_unique_id() if comm.rank == 0 else None
+        uid = comm.bcast(uid, root=0)
+        _NCCL[key] = nccl.NcclCommunicator(comm.size, uid, comm.rank)
+    return _NCCL[key]
+
+
 class NodeColumns:
     """The nodes of a scalar Lagrange space on a mesh of whole columns, column by column.
 
@@ -219,6 +356,9 @@ class NodeColumns:
 
     # ------------------------------------------------------------- exchange
     def _swap(self, a, src, dst, tag, add):
+        mode = getattr(self, "exchange", EXCHANGE)
+        if mode != "host":
+            return self._swap_packed(a, src, dst, tag, add, mode)
         cp, comm = self.cp, self.comm
         self.settle()                         # what the card still owes is not the exchange's
         t0 = time.time()
@@ -237,6 +377,84 @@ class NodeColumns:
                 a[dst[r]] += cp.asarray(b)
             else:
                 a[dst[r]] = cp.asarray(b)
+        self.settle()
+        self.times["exchange"] += time.time() - t0
+        return a
+
+    def _plan(self, src, dst, tag):
+        """The rims of all neighbours in one index array each way, where each neighbour's part starts, and
+        whether a column is received more than once (then the received values are added with atomics)."""
+        plans = self.__dict__.setdefault("_plans", {})
+        if tag not in plans:
+            cp = self.cp
+            sr, dr = sorted(src), sorted(dst)
+            si = cp.concatenate([src[r] for r in sr]) if sr else cp.zeros(0, cp.int64)
+            di = cp.concatenate([dst[r] for r in dr]) if dr else cp.zeros(0, cp.int64)
+            so = np.cumsum([0] + [int(src[r].size) for r in sr])
+            do = np.cumsum([0] + [int(dst[r].size) for r in dr])
+            dup = bool(di.size) and int(cp.unique(di).size) != int(di.size)
+            plans[tag] = (sr, si, so, dr, di, do, dup)
+        return plans[tag]
+
+    def _pinned(self, key, shape, dtype):
+        """A host array in pinned memory, kept for the next exchange of the same shape."""
+        bufs = self.__dict__.setdefault("_bufs", {})
+        k = (key, tuple(shape), np.dtype(dtype).str)
+        if k not in bufs:
+            n = int(np.prod(shape)) * np.dtype(dtype).itemsize
+            mem = self.cp.cuda.alloc_pinned_memory(max(n, 8))
+            bufs[k] = (mem, np.frombuffer(mem, dtype, int(np.prod(shape))).reshape(shape))
+        return bufs[k][1]
+
+    def _swap_packed(self, a, src, dst, tag, add, mode):
+        """:meth:`_swap` with all neighbours at once: through pinned host memory ("packed"), or on the cards'
+        own memory by a CUDA-aware MPI ("mpi") or by NCCL ("nccl")."""
+        cp, comm = self.cp, self.comm
+        self.settle()
+        t0 = time.time()
+        sr, si, so, dr, di, do, dup = self._plan(src, dst, tag)
+        tail = a.shape[1:]
+        if mode == "nccl" and a.dtype not in (np.float64, np.float32):
+            mode = "packed"
+        if mode == "packed":
+            sbuf = self._pinned(("s", tag), (int(so[-1]),) + tail, a.dtype)
+            rbuf = self._pinned(("r", tag), (int(do[-1]),) + tail, a.dtype)
+            reqs = [comm.Irecv(rbuf[do[k]:do[k + 1]], source=r, tag=tag) for k, r in enumerate(dr)]
+            if si.size:
+                a[si].get(out=sbuf)                       # one gather, one copy down (waits for it)
+            reqs += [comm.Isend(sbuf[so[k]:so[k + 1]], dest=r, tag=tag) for k, r in enumerate(sr)]
+            MPI.Request.Waitall(reqs)
+            got = cp.asarray(rbuf) if di.size else None   # one copy up
+        else:
+            sbuf = a[si] if si.size else cp.empty((0,) + tail, a.dtype)
+            rbuf = cp.empty((int(do[-1]),) + tail, a.dtype)
+            if mode == "mpi":
+                cp.cuda.get_current_stream().synchronize()     # the gather is done before MPI reads it
+                reqs = [comm.Irecv(rbuf[do[k]:do[k + 1]], source=r, tag=tag) for k, r in enumerate(dr)]
+                reqs += [comm.Isend(sbuf[so[k]:so[k + 1]], dest=r, tag=tag) for k, r in enumerate(sr)]
+                MPI.Request.Waitall(reqs)
+            else:
+                from cupy.cuda import nccl
+
+                nc = _nccl_comm(comm)
+                kind = nccl.NCCL_FLOAT64 if a.dtype == np.float64 else nccl.NCCL_FLOAT32
+                width = int(np.prod(tail)) if tail else 1
+                st = cp.cuda.get_current_stream().ptr
+                nccl.groupStart()
+                for k, r in enumerate(sr):
+                    nc.send(sbuf[so[k]:so[k + 1]].data.ptr, int(so[k + 1] - so[k]) * width, kind, r, st)
+                for k, r in enumerate(dr):
+                    nc.recv(rbuf[do[k]:do[k + 1]].data.ptr, int(do[k + 1] - do[k]) * width, kind, r, st)
+                nccl.groupEnd()
+            got = rbuf if di.size else None
+        if got is not None:
+            if not add:
+                a[di] = got
+            elif dup:
+
+                _scatter_add(self.cp, a, di, got)
+            else:
+                a[di] += got
         self.settle()
         self.times["exchange"] += time.time() - t0
         return a
@@ -418,7 +636,7 @@ class ColumnStokes:
         #: ``multilevel.TwoLevelStokes`` above the coarsest, whose preconditioner does not use it)
         self.use_collapsed = bool(collapsed)
         self._kernel_folders = _private_kernel_cache(problem.comm)
-        import cupy as cp
+        cp = _array_module()
 
         # CuPy takes the first card it sees and the kernels the one of the rank's place on its
         # node: on a rank that sees several, the arrays the two hand each other are on two cards
@@ -657,10 +875,18 @@ class ColumnStokes:
         return c.reduce(a)[:c.nco].ravel()
 
     # --------------------------------------------------------------- passes
-    def _run(self, kern, gk, dofs, leads, params, sinks):
+    def _run(self, kern, gk, dofs, leads, params, sinks, low=None):
         """One pass over a group in chunks: ``kern`` on the directions ``leads`` (gathered to
-        the elements), every output added into its accumulator at ``idx``."""
+        the elements), every output added into its accumulator at ``idx``; with ``low`` (the
+        number of velocity directions among ``leads``, first), the kernel in single precision on
+        every chunk (:func:`_low_fn`)."""
         fn, axes = kern
+        if low is not None:
+            if (fn, low, CENTER_F32) not in _LOW_FN:
+                # its first call compiles and autotunes, after the set-up has left CuPy's pool holding blocks that
+                # JAX cannot grow into (the autotuner ran out of memory below JAX's limit, jobs 14649 and 14652)
+                self.cp.get_default_memory_pool().free_all_blocks()
+            fn = _low_fn(fn, low)
         tabs, geo = gk.mapped()
         ne = int(gk.group.ne)
         args = (dofs,) + tuple(leads) + (tabs, geo, params)
@@ -673,9 +899,40 @@ class ColumnStokes:
                 accs[k] = _scatter(accs[k], sinks[k][1][a:b], r)
         return accs
 
-    def _velocity_local(self, ju, yu):
-        """``A`` times the local velocity ``ju``, added to the local ``yu`` (JAX arrays)."""
-        yu, = self._run(self.k["velocity"], self.gk, self.dofs, (ju[self.eu],), self.params, [(yu, self.eu)])
+    # The preconditioner's own products in single precision (HM_PREC_F32=1): on these cards the element kernels wait
+    # for their double-precision arithmetic (a chunk of the volume kernel took 0.0228 s in float64 and 0.0011 s in
+    # float32 at 10 km, job 14626).  The outer Krylov method's products stay in double precision, so the residual it
+    # converges is the exact one; FGMRES takes a preconditioner that is not quite the same linear operator.  A product
+    # is the preconditioner's when it is made inside ``precondition`` (``_inside``), or on a coarse level of the
+    # coupled multigrid (``_low_always``), all of whose work serves the finer level's preconditioner.
+    def _low(self):
+        return PREC_F32 and not getattr(self, "_force_high", 0) and (
+            getattr(self, "_low_always", False) or getattr(self, "_inside", 0) > 0)
+
+    def _coarse_residual(self, fn):
+        """``fn()``, a residual handed to a coarse correction (the collapsed problem's, or a coarser level's), in
+        double precision unless :data:`F32_COARSE`: in the 1 km Newton solve, single precision there too made the
+        column preconditioner's solves take up to three times the iterations and stall once (job 14708), where the
+        slow modes of the converged state live in the coarse corrections."""
+        if F32_COARSE or not PREC_F32:
+            return fn()
+        self._force_high = getattr(self, "_force_high", 0) + 1
+        try:
+            return fn()
+        finally:
+            self._force_high -= 1
+
+    def _velocity_local(self, ju, yu, low=False):
+        """``A`` times the local velocity ``ju``, added to the local ``yu`` (JAX arrays); with ``low``, the volume's
+        part in single precision.  The boundary kernels stay in double: the bed's penalty is 1e6 times the rest, and
+        in single precision its rounding is as large as the friction and the tangential stresses beside it (with every
+        kernel in single precision the solve to 1e-6 at 2 km took 14 iterations instead of 7, job 14654)."""
+        if low:
+            v, = self._run(self.k["velocity"], self.gk, self.dofs, (ju[self.eu],), self.params,
+                           [(jnp.zeros(ju.shape, jnp.float32), self.eu)], 1)
+            yu = yu + v.astype(jnp.float64)
+        else:
+            yu, = self._run(self.k["velocity"], self.gk, self.dofs, (ju[self.eu],), self.params, [(yu, self.eu)])
         for kb, gk, d, e in zip(self.bk, self.bgk, self.bdofs, self.beu):
             yu, = self._run(kb["velocity"], gk, d, (ju[e],), (), [(yu, e)])
         return yu
@@ -684,8 +941,25 @@ class ColumnStokes:
         """``K x`` for the unknowns this rank owns (cupy, the velocity then the pressure)."""
         t0 = time.time()
         ju, jp = _jax(self._local_u(x[:self.nu])), _jax(self._local_p(x[self.nu:]))
-        yu, yp = self._run(self.k["stokes"], self.gk, self.dofs, (ju[self.eu], jp[self.ep]), self.params,
-                           [(jnp.zeros_like(ju), self.eu), (jnp.zeros_like(jp), self.ep)])
+        if self._low():
+            # the volume in single precision; the bed's terms (the penalty, 1e6 times the rest) in double below
+            yu, yp = self._run(self.k["stokes"], self.gk, self.dofs, (ju[self.eu], jp[self.ep]), self.params,
+                               [(jnp.zeros(ju.shape, jnp.float32), self.eu), (jnp.zeros(jp.shape, jnp.float32), self.ep)], 1)
+            yu, yp = yu.astype(jnp.float64), yp.astype(jnp.float64)
+            if os.environ.get("HM_PREC_F32_CHECK") and not getattr(self, "_low_checked", False):
+                # once: how far the single-precision volume product is from the double one (collective)
+                self._low_checked = True
+                zu, zp = self._run(self.k["stokes"], self.gk, self.dofs, (ju[self.eu], jp[self.ep]), self.params,
+                                   [(jnp.zeros_like(ju), self.eu), (jnp.zeros_like(jp), self.ep)])
+                num = float(jnp.sum((yu - zu) ** 2) + jnp.sum((yp - zp) ** 2))
+                den = float(jnp.sum(zu ** 2) + jnp.sum(zp ** 2))
+                num, den = self.comm.allreduce(num), self.comm.allreduce(den)
+                if self.comm.rank == 0:
+                    print("      single-precision volume product (%s): relative difference %.2e from double"
+                          % ("centred" if CENTER_F32 else "not centred", np.sqrt(num / max(den, 1e-300))), flush=True)
+        else:
+            yu, yp = self._run(self.k["stokes"], self.gk, self.dofs, (ju[self.eu], jp[self.ep]), self.params,
+                               [(jnp.zeros_like(ju), self.eu), (jnp.zeros_like(jp), self.ep)])
         for kb, gk, d, e in zip(self.bk, self.bgk, self.bdofs, self.beu):
             yu, = self._run(kb["velocity"], gk, d, (ju[e],), (), [(yu, e)])
         out = self.cp.concatenate([self._owned_u(yu), self._owned_p(yp)])
@@ -696,7 +970,7 @@ class ColumnStokes:
     def apply_A(self, xu):
         t0 = time.time()
         ju = _jax(self._local_u(xu))
-        out = self._owned_u(self._velocity_local(ju, jnp.zeros_like(ju)))
+        out = self._owned_u(self._velocity_local(ju, jnp.zeros_like(ju), self._low()))
         self.settle()
         self.times["passes"] += time.time() - t0
         return out
@@ -719,13 +993,200 @@ class ColumnStokes:
         self.times["passes"] += time.time() - t0
         return out
 
+    # -------------------------------------------------------------- profile
+    def profile(self, x, say, reps=3):
+        """Where a product with the Jacobian, an exchange and a collapsed solve spend their time
+        (``HM_PROFILE`` in scale.py's measure), each part timed alone with the card settled and the ranks
+        started together, the slowest rank's mean of ``reps`` after a first call; whether each element group's
+        geometry stays on the card or is streamed from the host at every pass; and the other routes of the
+        exchange and of the collapsed solve against the ones in use, each checked against it.  Collective.
+        Returns a dict for the run's record."""
+        from hippymfem.fem import kernel as K
+
+        cp, comm = self.cp, self.comm
+        T, out = {}, {}
+
+        def sync():
+            cp.cuda.Device().synchronize()
+
+        def add(k, t):
+            T[k] = T.get(k, 0.0) + t
+
+        def report(title, keys, n):
+            v = np.array([T.get(k, 0.0) / n for k in keys])
+            hi = np.empty_like(v)
+            comm.Allreduce(v, hi, op=MPI.MAX)
+            out[title] = {k: float(h) for k, h in zip(keys, hi)}
+            if comm.rank == 0:
+                say("profile: %s (s, slowest rank): %s" % (title, ", ".join("%s %.4f" % (k, h) for k, h in zip(keys, hi))))
+
+        def timed(key, fn):
+            comm.Barrier()
+            sync()
+            t0 = time.time()
+            r = fn()
+            jax.block_until_ready(r)
+            sync()
+            add(key, time.time() - t0)
+            return r
+
+        # -- the geometry of every element group: on the card, or streamed at every pass
+        d = K.device()
+        try:
+            lim = int((d.memory_stats() or {}).get("bytes_limit", 0))
+        except Exception:                                        # noqa: BLE001
+            lim = 0
+        groups = [("volume", self.gk)] + [("boundary%d" % i, g) for i, g in enumerate(self.bgk)]
+        for name, gk in groups:
+            g = gk.group
+            nb = int(sum(getattr(g, n).nbytes for n in gk._geo_names))
+            ent = gk._dev.get(d)
+            if ent is None:
+                st = "not mapped"
+            elif ent[1] is None:
+                st = "streamed"
+            elif any(z is None for z in ent[1]):
+                st = "streamed in part (%s)" % ",".join(n for n, z in zip(gk._geo_names, ent[1]) if z is None)
+            else:
+                st = "on the card"
+            ns = comm.allreduce(int(st.startswith("streamed")))
+            out["geometry_" + name] = dict(elements=int(g.ne), gib=nb / 2 ** 30, state=st, ranks_streaming=ns)
+            if comm.rank == 0:
+                say("profile: group %s: %d elements, geometry %.2f GiB (%s), %s on rank 0, streamed on %d of %d ranks; "
+                    "chunks of %d; JAX's limit %.1f GiB, geometry streamed above %.1f GiB"
+                    % (name, int(g.ne), nb / 2 ** 30, ",".join(gk._geo_names), st, ns, comm.size, self.chunk,
+                       lim / 2 ** 30, K.GEOMETRY_STREAM_FRACTION * lim / 2 ** 30))
+
+        # -- a product with the Jacobian, part by part
+        def run_timed(kern, gk, dofs, leads, params, sinks, tag):
+            fn, axes = kern
+            tabs, geo = gk.mapped()
+            ne = int(gk.group.ne)
+            args = (dofs,) + tuple(leads) + (tabs, geo, params)
+            accs = [s[0] for s in sinks]
+            for a in range(0, ne, self.chunk):
+                b = min(a + self.chunk, ne)
+                t0 = time.time()
+                sl = _chunk_slices(args, axes, a, b)
+                jax.block_until_ready(sl)
+                t1 = time.time()
+                res = fn(*sl)
+                jax.block_until_ready(res)
+                t2 = time.time()
+                res = res if isinstance(res, tuple) else (res,)
+                for k, r in enumerate(res):
+                    accs[k] = _scatter(accs[k], sinks[k][1][a:b], r)
+                jax.block_until_ready(accs)
+                t3 = time.time()
+                add(tag + "_slice", t1 - t0)
+                add(tag + "_kernel", t2 - t1)
+                add(tag + "_scatter", t3 - t2)
+            return accs
+
+        nu = self.nu
+        xu, xp = x[:nu], x[nu:]
+        for rep in range(reps + 1):
+            if rep == 1:
+                T.clear()
+            e0 = self.times["exchange"]
+            ju, jp = timed("to_elements_local", lambda: (_jax(self._local_u(xu)), _jax(self._local_p(xp))))
+            add("to_elements_local_exchange", self.times["exchange"] - e0)
+            ue, pe = timed("gather", lambda: (ju[self.eu], jp[self.ep]))
+            comm.Barrier()
+            sync()
+            yu, yp = run_timed(self.k["stokes"], self.gk, self.dofs, (ue, pe), self.params,
+                               [(jnp.zeros_like(ju), self.eu), (jnp.zeros_like(jp), self.ep)], "volume")
+            for kb, gk, dd, e in zip(self.bk, self.bgk, self.bdofs, self.beu):
+                ub = timed("gather_boundary", lambda: ju[e])
+                yu, = run_timed(kb["velocity"], gk, dd, (ub,), (), [(yu, e)], "boundary")
+            e0 = self.times["exchange"]
+            timed("to_owned", lambda: cp.concatenate([self._owned_u(yu), self._owned_p(yp)]))
+            add("to_owned_exchange", self.times["exchange"] - e0)
+            timed("apply_whole", lambda: self.apply(x))
+        report("product", ["apply_whole", "to_elements_local", "to_elements_local_exchange", "gather", "volume_slice",
+                           "volume_kernel", "volume_scatter", "gather_boundary", "boundary_slice", "boundary_kernel",
+                           "boundary_scatter", "to_owned", "to_owned_exchange"], reps)
+        if os.environ.get("HM_PROFILE_F32"):
+            # the volume kernel on its first chunk with every float64 array as float32: whether its arithmetic
+            # in double precision (a 64th of the single-precision rate on these cards) is what it waits for
+            fn, axes = self.k["stokes"]
+            tabs, geo = self.gk.mapped()
+            sl = _chunk_slices((self.dofs, ue, pe, tabs, geo, self.params), axes, 0, min(self.chunk, int(self.gk.group.ne)))
+            jax.block_until_ready(sl)
+            f32 = lambda z: z.astype(jnp.float32) if getattr(z, "dtype", None) == jnp.float64 else z
+            for name, s in (("float64", sl), ("float32", jax.tree_util.tree_map(f32, sl))):
+                r = fn(*s)
+                jax.block_until_ready(r)
+                t0 = time.time()
+                for _ in range(5):
+                    r = fn(*s)
+                    jax.block_until_ready(r)
+                add("kernel_chunk_" + name, (time.time() - t0) / 5)
+                if comm.rank == 0:
+                    say("profile: kernel on a chunk with %s inputs gives %s" % (
+                        name, ",".join(str(z.dtype) for z in (r if isinstance(r, tuple) else (r,)))))
+            report("kernel_precision", ["kernel_chunk_float64", "kernel_chunk_float32"], 1)
+
+        # -- the collapsed solve, through the host and on the card
+        if self._coarse is not None and self.ncell:
+            r = xu.copy()
+            keep = getattr(self, "coarse_device", _COARSE_DEVICE)
+            routes = [False, True] if hm.config.hypre_device else [False]
+            z = {}
+            for dev in routes:
+                self.coarse_device = dev
+                for rep in range(reps + 1):
+                    z[dev] = timed("collapsed_" + ("card" if dev else "host"), lambda: self.coarse(r))
+                    if rep == 0:
+                        T.pop("collapsed_" + ("card" if dev else "host"))
+            self.coarse_device = keep
+            if True in z:
+                dz = cp.asarray(z[True]) - cp.asarray(z[False])
+                rel = float(np.sqrt(comm.allreduce(float(cp.vdot(dz, dz))) /
+                                    max(comm.allreduce(float(cp.vdot(z[False], z[False]))), 1e-300)))
+                out["collapsed_card_vs_host"] = rel
+                if comm.rank == 0:
+                    say("profile: collapsed solve on the card against through the host: relative difference %.2e" % rel)
+            report("collapsed", ["collapsed_host"] + (["collapsed_card"] if True in z else []), reps)
+
+        # -- the exchange of a velocity array (columns, levels, 3), every route against the one in use
+        cu = self.cu
+        a0 = cp.random.default_rng(comm.rank).standard_normal((cu.ncl, cu.L, 3))
+        modes = [m for m in os.environ.get("HM_PROFILE_EXCHANGES", "host,packed,nccl").split(",") if m]
+        keep = getattr(cu, "exchange", EXCHANGE)
+        ref = None
+        sizes = comm.allreduce(int(sum(int(v.size) for v in cu.send.values())) * cu.L * 3 * 8, op=MPI.MAX)
+        nmax = comm.allreduce(len(cu.send), op=MPI.MAX)           # (collective: never inside the rank-0 print)
+        if comm.rank == 0:
+            say("profile: exchange: up to %d neighbours, %.2f MB sent by a rank at the most" % (nmax, sizes / 1e6))
+        for m in modes:
+            cu.exchange = m
+            try:
+                for rep in range(reps + 1):
+                    f = timed("fill_" + m, lambda: cu.fill(a0.copy()))
+                    g = timed("reduce_" + m, lambda: cu.reduce(a0.copy()))
+                    if rep == 0:
+                        T.pop("fill_" + m)
+                        T.pop("reduce_" + m)
+                if ref is None:
+                    ref = (f, g)
+                err = max(float(cp.abs(f - ref[0]).max()), float(cp.abs(g - ref[1]).max()))
+                err = comm.allreduce(err, op=MPI.MAX)
+                out["exchange_" + m + "_error"] = err
+                if comm.rank == 0:
+                    say("profile: exchange %s: largest difference from %s %.1e" % (m, modes[0], err))
+                report("exchange_" + m, ["fill_" + m, "reduce_" + m], reps)     # each route as it is done
+            except Exception as e:                               # noqa: BLE001
+                say("profile: exchange %s failed on rank %d: %r" % (m, comm.rank, e))
+        cu.exchange = keep
+        return out
+
     # ---------------------------------------------------------------- setup
     def factorize(self, state):
         """The preconditioner at ``state = (u, p, m3, eps2)``, the point the Newton system is
         linearized at: the blocks of the columns, the collapsed problem and its multigrid,
         the blocks of the columns' Schur complement."""
         t_all = time.time()
-        import cupyx
 
         cp, pb, cu = self.cp, self.pb, self.cu
         # the solves since the last set-up leave CuPy's pool holding blocks it does not use: with deflation in
@@ -758,18 +1219,19 @@ class ColumnStokes:
 
         def take(Ae, geom, a, b):
             ecol, elev, ecell = (g_[a:b] for g_ in geom)
-            vals = Ae[:, self.src_r, self.src_c]
+            vals = Ae[:, self.src_r, self.src_c].astype(band.dtype, copy=False)     # (single precision: HM_SETUP_F32)
             la, lb = elev[:, self._pa], elev[:, self._pb]
             tgt = ((ecol[:, self._pa].astype(cp.int64) * L + la) * 5 + (lb - la + 2)) * 9 + self._cc[None, :]
-            cupyx.scatter_add(band, tgt.ravel(), vals.ravel())
+            _scatter_add(self.cp, band, tgt.ravel(), vals.ravel())
             if cells is None:
                 return
             n = Ae.shape[0]
             C = Ae.reshape(n, 3, nd, 3, nd)[:, :, self.by_line][:, :, :, :, self.by_line]
             C = C.reshape(n, 3, nf, per, 3, nf, per).sum(axis=(3, 6))          # (n, 3, nf, 3, nf)
-            cupyx.scatter_add(cells, ecell, C.transpose(0, 2, 1, 4, 3).reshape(n, 3 * nf, 3 * nf))
+            _scatter_add(self.cp, cells, ecell,
+                         C.transpose(0, 2, 1, 4, 3).reshape(n, 3 * nf, 3 * nf).astype(cells.dtype, copy=False))
 
-        for g_, a, b, Ae in pb.kernel.element_matrix_chunks(V, U, loc, params=(eps2,)):
+        for g_, a, b, Ae in _element_matrix_chunks(pb.kernel, V, U, loc, (eps2,), SETUP_F32):
             take(cp.from_dlpack(Ae), self.geom[0], a, b)
         for ki, K in enumerate(self.bkernels):
             for g_, a, b, Ae in K.element_matrix_chunks(V, U, loc):
@@ -1113,6 +1575,10 @@ class ColumnStokes:
             out = cp.broadcast_to(z, (cu.nco, cu.L, 3)).ravel()
             self.times["coarse"] += time.time() - t0
             return out
+        if getattr(self, "coarse_device", _COARSE_DEVICE) and hm.config.hypre_device and not getattr(self, "_dump_rhs", 0):
+            out = self._coarse_on_card(r)
+            self.times["coarse"] += time.time() - t0
+            return out
         b3 = cp.asnumpy(r.reshape(cu.nco, cu.L, 3).sum(axis=1))
         if getattr(self, "_dump_rhs", 0) > 0:
             self._dump_rhs -= 1
@@ -1135,6 +1601,46 @@ class ColumnStokes:
         out = cp.broadcast_to(z, (cu.nco, cu.L, 3)).ravel()
         self.times["coarse"] += time.time() - t0
         return out
+
+    def _card_view(self, pv, write):
+        """The device copy of the hypre vector of the ParVector ``pv`` as a CuPy array (``write``: to be
+        overwritten whole, so nothing is copied up first; else to be read).  MFEM on the card keeps both copies
+        and knows which is current, so hypre's next use reads this one."""
+        hv = pv.hypre
+        n = int(hv.Size())
+        ptr = hv.Write() if write else hv.Read()
+        cp = self.cp
+        mem = cp.cuda.UnownedMemory(int(ptr), n * 8, pv)
+        return cp.ndarray((n,), dtype=cp.float64, memptr=cp.cuda.MemoryPointer(mem, 0))
+
+    def _coarse_on_card(self, r):
+        """:meth:`coarse` with hypre on the card (``HM_COARSE_DEVICE=1``): the right-hand side summed, turned
+        into the frame of the bed and handed to hypre, and its solution back, all in device memory, where the
+        route through the host copies them down and up and turns them with NumPy."""
+        cp, cu = self.cp, self.cu
+        b3 = r.reshape(cu.nco, cu.L, 3).sum(axis=1)
+        F = None
+        if self._frame is not None:
+            if getattr(self, "_frame_src", None) is not self._frame:
+                self._frame_card, self._frame_src = cp.asarray(self._frame), self._frame
+            F = self._frame_card
+            b3 = cp.einsum("cij,ci->cj", F, b3)
+        bv, xv = self._card_view(self._cb, True), self._card_view(self._cx, True)
+        bv[:] = b3.ravel()
+        xv.fill(0.0)
+        cp.cuda.Device().synchronize()            # hypre's stream may be another than CuPy's
+        self._coarse[2].Mult(self._cb.hypre, self._cx.hypre)
+        cp.cuda.Device().synchronize()
+        if self.coarse_krylov == "none":
+            self.coarse_its.append(self.coarse_maxit)
+        else:
+            its = mfem.intp()
+            self._coarse[2].GetNumIterations(its)
+            self.coarse_its.append(int(its.value()))
+        x3 = self._card_view(self._cx, False).reshape(cu.nco, 3).copy()
+        if F is not None:
+            x3 = cp.einsum("cij,cj->ci", F, x3)
+        return cp.broadcast_to(x3.reshape(cu.nco, 1, 3), (cu.nco, cu.L, 3)).ravel()
 
     def columns_solve(self, r):
         t0 = time.time()
@@ -1217,7 +1723,7 @@ class ColumnStokes:
     def velocity(self, r):
         """The two-level method of the velocity block: columns, collapsed, columns."""
         z = self.smooth(r)
-        z = z + self.coarse(r - self.apply_A(z))
+        z = z + self.coarse(self._coarse_residual(lambda: r - self.apply_A(z)))
         return self.smooth(r, z)
 
     def _divergence(self, loc, eps2):
@@ -1232,19 +1738,17 @@ class ColumnStokes:
 
     def fast_B(self, xu):
         """``B x`` with the stored element matrices."""
-        import cupyx
 
         cp, cq = self.cp, self.cq
         tail = xu.shape[1:]
         xe = self._local_u(xu)[self.eu_c].astype(cp.float32)
         ye = cp.matmul(self.Be, xe.reshape(xe.shape[:2] + (-1,))).reshape(xe.shape[:1] + (-1,) + tail).astype(cp.float64)
         a = cp.zeros((cq.ncl * cq.L,) + tail)
-        cupyx.scatter_add(a, self.ep_c, ye)
+        _scatter_add(self.cp, a, self.ep_c, ye)
         return cq.reduce(a.reshape((cq.ncl, cq.L) + tail))[:cq.nco].reshape((-1,) + tail)
 
     def fast_Bt(self, xp):
         """``B^T x`` with the stored element matrices."""
-        import cupyx
 
         cp, cu = self.cp, self.cu
         tail = xp.shape[1:]
@@ -1254,7 +1758,7 @@ class ColumnStokes:
         ye = cp.matmul(xe.reshape(xe.shape[:2] + (-1,)).transpose(0, 2, 1), self.Be).transpose(0, 2, 1)
         ye = ye.reshape(xe.shape[:1] + (-1,) + tail).astype(cp.float64, order="C")
         a = cp.zeros((cu.ncl * cu.L * 3,) + tail)
-        cupyx.scatter_add(a, self.eu_c, ye)
+        _scatter_add(self.cp, a, self.eu_c, ye)
         return cu.reduce(a.reshape((cu.ncl, cu.L, 3) + tail))[:cu.nco].reshape((-1,) + tail)
 
     def schur(self, q):
@@ -1380,6 +1884,13 @@ class ColumnStokes:
         return allreduce(self.comm, float(self.dots(a[None, :], b)[0]))
 
     def precondition(self, r):
+        self._inside = getattr(self, "_inside", 0) + 1         # its products may be in single precision (_low)
+        try:
+            return self._precondition_modes(r)
+        finally:
+            self._inside -= 1
+
+    def _precondition_modes(self, r):
         if self._modes is not None and self._AZ is not None:
             # the coarse space of ``set_coarse_modes``, with the preconditioner as in A-DEF1:
             # z = M (r - A Z c) + Z c, c = E^-1 Z^T r
@@ -1658,14 +2169,13 @@ class ColumnStokes:
         ``1 / sqrt(a_ii)`` on the velocity (the diagonal of its block) and ``1 / sqrt(s_ii)`` on the
         pressure with ``s_ii = sum_j B_ij^2 / a_jj`` taken element by element.  The plain norm
         counts a row of the bed's penalty (1e6) a thousand times what its error is worth."""
-        import cupyx
 
         cp, cq = self.cp, self.cq
         du = cp.maximum(self._diag_u, 1e-300)
         xe = (1.0 / self._local_u(du))[self.eu_c].astype(cp.float32)
         ye = cp.matmul(self.Be ** 2, xe.reshape(xe.shape[0], -1, 1)).reshape(xe.shape[0], -1).astype(cp.float64)
         a = cp.zeros(cq.ncl * cq.L)
-        cupyx.scatter_add(a, self.ep_c, ye)
+        _scatter_add(self.cp, a, self.ep_c, ye)
         sp = cq.reduce(a.reshape(cq.ncl, cq.L))[:cq.nco].ravel()
         self._W = cp.concatenate([1.0 / cp.sqrt(du), 1.0 / cp.sqrt(cp.maximum(sp, 1e-300))])
 
