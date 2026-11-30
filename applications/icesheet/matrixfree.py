@@ -125,6 +125,25 @@ def _lincomb(c, M):
     return y
 
 
+def _rows(A, M):
+    """``A @ M`` for a few rows ``A`` (``(p, k)``, or one ``(k,)``) and the rows of ``M`` (``(k, n)``): CuPy's product
+    but on AMD cards, where it is one :func:`_lincomb` a row of ``A``.  hipBLAS's gemm is wrong there as its gemv is:
+    (4 x 17) @ (17 x 36 900 001) gave entries off by 12 on an MI355X, while 17 x 36 900 000 and 31 x 27 000 001 were
+    right (Lux, 2026-11-29, jobs/blastest); GCRO-DR's restarts take these products, and its residual then grew."""
+    if isinstance(M, np.ndarray):
+        return np.asarray(A) @ M
+    import cupy as cp
+
+    if not cp.cuda.runtime.is_hip:
+        return cp.asarray(A) @ M
+    A = cp.asnumpy(A) if isinstance(A, cp.ndarray) else np.asarray(A)
+    if A.ndim == 1:
+        return _lincomb(A, M)
+    if A.shape[0] == 0:
+        return cp.empty((0, M.shape[1]), dtype=M.dtype)
+    return cp.stack([_lincomb(a, M) for a in A])
+
+
 @jax.jit
 def _scatter(y, idx, vals):
     return y.at[idx.reshape(-1)].add(vals.reshape(-1))
@@ -184,6 +203,9 @@ _LOW_FN = {}
 #: keeps in single precision too few digits of the differences that make its strain rate.  Uncentred, the velocity
 #: probe at 1 km took 58 iterations instead of 40 (job 14692).
 CENTER_F32 = os.environ.get("HM_PREC_F32_CENTER", "1") not in ("", "0")
+#: the precision of the single-precision kernels' dots and einsums (jax.default_matmul_precision): ``highest`` is real
+#: float32; ``default`` lets XLA use TF32 on NVIDIA cards (the setting of the first runs, before 2026-11-29)
+F32_MATMUL = os.environ.get("HM_PREC_F32_MATMUL", "highest")
 
 
 def _center(v):
@@ -198,17 +220,23 @@ def _low_fn(fn, nvel=0):
     budget out at the first compile, jobs 14649 and 14652).  With :data:`CENTER_F32` the state's velocity (the first
     slot of the element dofs, the call's first argument) and the first ``nvel`` directions after it are centred first
     (:func:`_center`), in double precision."""
-    key = (fn, nvel, CENTER_F32)
+    key = (fn, nvel, CENTER_F32, F32_MATMUL)
     f = _LOW_FN.get(key)
     if f is None:
+        # the kernel's einsums in real single precision: XLA's default for a float32 dot on an NVIDIA card is TF32,
+        # whose 10-bit mantissa put the products 3.5e-4 to 5.4e-4 from double precision and tripled the iterations
+        # of the 1 km Newton solve (job 14708); on AMD cards, which compute float32 as such, single precision left
+        # that solve's iterations unchanged (Lux, 2026-11-29).  HM_PREC_F32_MATMUL=default restores TF32.
         if CENTER_F32:
             def g(dofs, *rest):
                 dofs = (_center(dofs[0]),) + tuple(dofs[1:])
                 rest = tuple(_center(r) if k < nvel else r for k, r in enumerate(rest))
-                return fn(*jax.tree_util.tree_map(_to32, (dofs,) + rest))
+                with jax.default_matmul_precision(F32_MATMUL):
+                    return fn(*jax.tree_util.tree_map(_to32, (dofs,) + rest))
         else:
             def g(*s):
-                return fn(*jax.tree_util.tree_map(_to32, s))
+                with jax.default_matmul_precision(F32_MATMUL):
+                    return fn(*jax.tree_util.tree_map(_to32, s))
         f = _LOW_FN[key] = jax.jit(g)
     return f
 
@@ -1037,7 +1065,12 @@ class ColumnStokes:
         except Exception:                                        # noqa: BLE001
             lim = 0
         groups = [("volume", self.gk)] + [("boundary%d" % i, g) for i, g in enumerate(self.bgk)]
-        for name, gk in groups:
+        # one allreduce a group, and ranks differ in their number of groups: every rank goes round the most
+        for i in range(comm.allreduce(len(groups), op=MPI.MAX)):
+            if i >= len(groups):
+                comm.allreduce(0)
+                continue
+            name, gk = groups[i]
             g = gk.group
             nb = int(sum(getattr(g, n).nbytes for n in gk._geo_names))
             ent = gk._dev.get(d)
@@ -1096,7 +1129,15 @@ class ColumnStokes:
             sync()
             yu, yp = run_timed(self.k["stokes"], self.gk, self.dofs, (ue, pe), self.params,
                                [(jnp.zeros_like(ju), self.eu), (jnp.zeros_like(jp), self.ep)], "volume")
-            for kb, gk, dd, e in zip(self.bk, self.bgk, self.bdofs, self.beu):
+            # ranks hold different numbers of boundary groups (a rank without a shelf front has none of its own),
+            # and timed() starts with a barrier: every rank goes round the most groups any rank has, those without
+            # the group timing nothing, or ranks with fewer groups leave the others in a barrier (Lux, 16 ranks on
+            # 2 nodes, 2026-11-29)
+            for i in range(comm.allreduce(len(self.bgk), op=MPI.MAX)):
+                if i >= len(self.bgk):
+                    timed("gather_boundary", lambda: None)
+                    continue
+                kb, gk, dd, e = self.bk[i], self.bgk[i], self.bdofs[i], self.beu[i]
                 ub = timed("gather_boundary", lambda: ju[e])
                 yu, = run_timed(kb["velocity"], gk, dd, (ub,), (), [(yu, e)], "boundary")
             e0 = self.times["exchange"]
@@ -1898,7 +1939,7 @@ class ColumnStokes:
             h = np.empty(self._modes.shape[0])
             self.comm.Allreduce(cp.asnumpy(self.dots(self._modes, r)), h)
             c = cp.asarray(self._Einv @ h)
-            return self._precondition(r - c @ self._AZ) + c @ self._modes
+            return self._precondition(r - _rows(c, self._AZ)) + _rows(c, self._modes)
         return self._precondition(r)
 
     def _precondition(self, r):
@@ -2106,7 +2147,7 @@ class ColumnStokes:
         w, Q = np.linalg.eigh(0.5 * (G + G.T))
         keep = w > 1e-12 * max(w.max(), 1e-300)
         T = cp.asarray((Q[:, keep] / np.sqrt(w[keep])).T)  # rows T C orthonormal
-        return T @ U, T @ C, T @ Ut
+        return _rows(T, U), _rows(T, C), _rows(T, Ut)
 
     def _deflation_space(self, U, C, Ut, Z, V, Hb, Bm, kd):
         """The next U, C, Ut.  With the cycle's A [U; Z]^T = [C; V]^T G, G = [[I, B], [0, H]], and the preconditioned
@@ -2153,13 +2194,13 @@ class ColumnStokes:
         keep = d > 1e-12 * max(d.max(), 1e-300)
         Q, R, Pr = Q[:, keep], R[np.ix_(keep, keep)], Pr[:, keep]
         Pinv = Pr @ np.linalg.inv(R)
-        Cn = cp.asarray(Q[kc:].T) @ V
-        Un = cp.asarray(Pinv[kc:].T) @ Z
-        Utn = cp.asarray(Pinv[kc:].T) @ V[:mk]
+        Cn = _rows(Q[kc:].T, V)
+        Un = _rows(Pinv[kc:].T, Z)
+        Utn = _rows(Pinv[kc:].T, V[:mk])
         if kc:
-            Cn += cp.asarray(Q[:kc].T) @ C
-            Un += cp.asarray(Pinv[:kc].T) @ U
-            Utn += cp.asarray(Pinv[:kc].T) @ Ut
+            Cn += _rows(Q[:kc].T, C)
+            Un += _rows(Pinv[:kc].T, U)
+            Utn += _rows(Pinv[:kc].T, Ut)
         if self.verbose:
             print("      deflation: %d vectors, harmonic Ritz values %s" % (Cn.shape[0], " ".join("%.3g" % abs(t) for t in th[:kd])), flush=True)
         return Un, Cn, Utn

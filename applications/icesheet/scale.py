@@ -606,9 +606,13 @@ def main(argv=None):
                 got["p"].append(z["p"][m1])
                 meta = {k: z[k] for k in ("nz", "res", "refine", "unknowns") if k in z.files}
         out = {k: np.concatenate(v, axis=1 if k == "u" else 0) for k, v in got.items()}
-        if out["X2"].shape[0] != X2.shape[0] or out["X1"].shape[0] != X1.shape[0]:
-            raise RuntimeError("the solution in %s does not hold this rank's nodes (%d of %d, %d of %d)"
-                               % (folder, out["X2"].shape[0], X2.shape[0], out["X1"].shape[0], X1.shape[0]))
+        # every column of this rank must be there; its nodes need not match ours in number, since a solution
+        # saved with other layers is interpolated along the columns (Lux, 2026-11-29: the node counts differed
+        # by 5/9 when a 2-layer solution started a 4-layer run on other ranks, and the old check failed)
+        got2, got1 = np.unique(keys(out["X2"])), np.unique(keys(out["X1"]))
+        if not (np.array_equal(got2, mine2) and np.array_equal(got1, mine1)):
+            raise RuntimeError("the solution in %s does not hold this rank's columns (%d of %d, %d of %d)"
+                               % (folder, got2.size, mine2.size, got1.size, mine1.size))
         out.update(meta)
         say("read the solution of %d ranks in %s onto %d" % (len(files), folder, comm.size))
         return out
