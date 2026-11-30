@@ -1,6 +1,6 @@
 {
  "done": true,
- "note": "the parameter of out/cala5n2, one nudging step (tools/calibrate.py) toward the observed speed of the forward solve /storage/scratch/pchen402/hippymfem_runs/anim/cache/surface_hd64b_sB.npz",
+ "note": "the parameter of out/cala5n2, one nudging step (tools/calibrate.py) toward the observed speed of the forward solve anim/cache/surface_hd64b_sB.npz",
  "calibrated_from": "out/cala5n2",
  "report": {
   "friction": {

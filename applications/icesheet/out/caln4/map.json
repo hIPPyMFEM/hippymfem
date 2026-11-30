@@ -1,0 +1,42 @@
+{
+ "done": true,
+ "note": "the parameter of out/caln3, one nudging step (tools/calibrate.py) toward the observed speed of the forward solve anim/cache/surface_hdn3_sA.npz",
+ "calibrated_from": "out/caln3",
+ "report": {
+  "friction": {
+   "nodes": 86700,
+   "data_nodes": 193742,
+   "moved": 72513,
+   "data_log_ratio_median": 0.01027635896200719,
+   "step_mean": -0.03982966061025306,
+   "step_abs_max": 0.7,
+   "at_max_step": 4333,
+   "from_base_abs_max": 2.0000000000000004,
+   "at_max_total": 10030
+  },
+  "grounded_stiffness": {
+   "nodes": 86700,
+   "moved": 65,
+   "share_median": 0.9797836041065308,
+   "friction_weight_median": 1.0,
+   "nodes_share_below_full": 66,
+   "step_mean": -0.25845009010153963,
+   "step_abs_max": 0.6,
+   "at_max_step": 10,
+   "theta_min": -1.2,
+   "theta_max": 0.0,
+   "at_max_total": 25
+  },
+  "shelf_stiffness": {
+   "nodes": 54533,
+   "data_nodes": 213338,
+   "moved": 53602,
+   "data_log_ratio_median": -0.043827984290245425,
+   "step_mean": -0.006979037205674745,
+   "step_abs_max": 0.7,
+   "at_max_step": 9,
+   "from_base_abs_max": 2.0000000000000004,
+   "at_max_total": 62
+  }
+ }
+}

@@ -59,7 +59,7 @@
  "out": "out/real_a5n_gn8",
  "calibrated": {
   "run": "out/cala5n2",
-  "lattice": "/storage/scratch/pchen402/hippymfem_runs/anim/cache/surface_hd64b_sB.npz",
+  "lattice": "anim/cache/surface_hd64b_sB.npz",
   "on": "out/real_a5c50",
   "gain": 0.0,
   "shelf_gain": 0.6,
