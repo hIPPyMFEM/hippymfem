@@ -1308,10 +1308,24 @@ class IceSheet(PDEProblem):
         if not self.gauss_newton_approx:
             raise NotImplementedError("the full Hessian blocks: use gauss_newton_approx=True")
 
-    def solveIncremental(self, out, rhs, is_adj):
+    def solveIncremental(self, out, rhs, is_adj, rel_tolerance=None):
+        """``J out = rhs`` (``J = J^T``).  ``rel_tolerance``: where looser than an iterative
+        solver's own (``rtol_tight``), the solve stops there (the library's Newton-CG asks
+        for it through ``ReducedHessian.set_accuracy``, ``cg_incremental_tolerance``)."""
         self._at_check()                           # the solver holds this point's Jacobian
         self.counters["incremental"] += 1
-        self._solve(out, rhs, incremental=True)    # J = J^T
+        tight = getattr(self.solver, "rtol_tight", None)
+        if rel_tolerance and tight is not None and float(rel_tolerance) > tight:
+            t0 = time.time()
+            self.solver.rtol = float(rel_tolerance)
+            try:
+                self.solver.solve(out, rhs)
+            finally:
+                self.solver.rtol = tight
+            self.counters["solves"] += 1
+            self.counters["solve_s"] += time.time() - t0
+            return out
+        self._solve(out, rhs, incremental=True)
         return out
 
     def apply_ij(self, i, j, dir, out):

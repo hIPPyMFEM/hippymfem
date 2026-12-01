@@ -123,6 +123,11 @@ def parse(argv=None):
                         "synthetic problem, fit:6 for the observed one")
     g.add_argument("--max-newton", type=int, default=None, help="0: take the starting point, or a stopped run's iterate")
     g.add_argument("--cg-max", type=int, default=None)
+    g.add_argument("--cg-incremental-rtol", type=float, default=None,
+                   help="the relative tolerance of the incremental solves of a Hessian action inside Newton-CG, where "
+                        "looser than --krylov-rtol (the library's cg_incremental_tolerance: never more than a thousandth "
+                        "of that CG's own tolerance, so 1e-4 holds while CG stops at 0.1 or more, and tightens to 3e-5 "
+                        "at the end of a --rtol 1e-3 solve); the deriv stage's Hessian action takes it as well")
     g.add_argument("--rtol", type=float, default=None, help="gradient reduction of the MAP point (1e-5; observed 1e-3)")
     g.add_argument("--g-ref", type=float, default=None,
                    help="the gradient norm --rtol is relative to (default: the first); for a start from another run's "
@@ -763,6 +768,17 @@ def stage_deriv(R, model, prior, z):
     n0, t0 = mark()
     H.mult(d, hd)
     piece("hessian_action", n0, t0, dHd=float(hd.inner(d)))
+    tol = getattr(R.a, "cg_incremental_rtol", None)
+    if tol:
+        # the same action with the incremental solves stopped at --cg-incremental-rtol (Newton-CG's early steps)
+        H.set_accuracy(tol)
+        hl = pb.Vm.vector()
+        n0, t0 = mark()
+        H.mult(d, hl)
+        H.set_accuracy(None)
+        hl.axpy(-1.0, hd)
+        piece("hessian_action_loose", n0, t0, rtol=float(tol), dHd=float(hd.inner(d)) + float(hl.inner(d)),
+              rel_change=float(np.sqrt(hl.inner(hl) / max(hd.inner(hd), 1e-300))))
     rec["solver"] = sv.describe() if hasattr(sv, "describe") else None
     R.dump("deriv.json", rec)
     return rec
@@ -981,6 +997,8 @@ def stage_map(R, model, prior, z):
     params["max_iter"] = a.max_newton
     params["GN_iter"] = a.max_newton + 1
     params["cg_max_iter"] = a.cg_max
+    if getattr(a, "cg_incremental_rtol", None):
+        params["cg_incremental_tolerance"] = a.cg_incremental_rtol
     params["rel_tolerance"] = a.rtol
     params["abs_tolerance"] = 0.0
     params["print_level"] = 0 if R.rank0 else -1
@@ -1387,7 +1405,7 @@ RUN_ONLY = ("out", "stages", "time_limit", "solver", "factors", "jacobian", "ini
             # the matrix-free solver's settings and where its first solve starts: not the problem's
             "krylov_maxit", "restart", "deflate", "deflate_recycle", "coarse", "coarse_frame", "coarse_krylov",
             "coarse_maxit", "coarse_rtol", "rtol_loose", "sweeps", "smooth_range", "schur_every", "setup_every",
-            "start_from")
+            "start_from", "cg_incremental_rtol")
 
 
 def stop_requested(out):
