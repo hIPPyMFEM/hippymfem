@@ -707,6 +707,9 @@ class ColumnStokes:
         self.chunk = int(chunk)
         self.verbose = pb.verbose if verbose is None else (verbose and comm.rank == 0)
         self.iterations, self.coarse_its, self.probes = [], [], 0
+        #: the residual each solve reached, relative to its right-hand side's (or, after a kept preconditioner
+        #: was made anew within the solve, to the residual it continued from)
+        self.reached = []
         self.block_dtype, self.patch_bytes, self.probe_bytes = cp.float32, float(patch_bytes), float(probe_bytes)
         self._rowdot = cp.ReductionKernel("T x, T y", "T z", "x * y", "a + b", "z = a", "0", "rowdot")
         self.Be, self.pmid, self.factorizations, self.schur_every = None, None, 0, max(1, int(schur_every))
@@ -2338,6 +2341,7 @@ class ColumnStokes:
         x.array[:nv] = cp.asnumpy(self.from_layout_u(sol[:self.nu]))
         x.array[nv:] = cp.asnumpy(self.from_layout_p(sol[self.nu:]))
         self.iterations.append(int(its))
+        self.reached.append(float(rel))
         # the fall of the residual per iteration (log; 0 for a solve with nothing to do): ``_may_reuse``'s measure,
         # of the preconditioner that finished the solve
         n_last = fresh_part if fresh_part is not None else its

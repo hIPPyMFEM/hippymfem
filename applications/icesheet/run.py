@@ -20,6 +20,8 @@ resumes where it stopped:
 ``data``    the observations;
 ``verify``  the gradient and the linearized state against finite differences, and the
             symmetry of the Gauss-Newton Hessian;
+``deriv``   what a forward solve, a gradient and a Gauss-Newton Hessian action cost at the
+            starting point, with each linear solve's iterations and the residual it reached;
 ``map``     the MAP point by inexact Gauss-Newton-CG (``hm.ReducedSpaceNewtonCG``);
 ``eig``     the eigenvalues of the misfit Hessian against the prior at the MAP point, a
             block of products at a time until they have gone below one;
@@ -171,10 +173,40 @@ def parse(argv=None):
     g.add_argument("--solver", choices=("cudss", "scipy", "columns"), default="cudss",
                    help="scipy: a host solve, for small meshes; columns: no matrix at all (matrixfree.py), for meshes "
                         "whose factors do not fit a card (10 km with five layers)")
-    g.add_argument("--krylov-rtol", type=float, default=1e-8, help="columns: tolerance of the linear solves")
+    g.add_argument("--krylov-rtol", type=float, default=1e-8,
+                   help="columns: tolerance of the adjoint and incremental solves, and of a Newton step's at the end")
+    g.add_argument("--krylov-maxit", type=int, default=300, help="columns: iterations of a linear solve at most")
     g.add_argument("--forward-rtol", type=float, default=1e-8,
                    help="the fall of the residual that ends a forward solve (with --solver columns a tighter one, and a "
                         "tighter --krylov-rtol, take the gradient's accuracy further)")
+    # the matrix-free solver's settings, as scale.py's (matrixfree.ColumnStokes); the defaults are the ones of the
+    # papers' kilometre-scale solves (2026-12-01): FGCRO-DR(16) with 4 Ritz vectors, the collapsed problem in the
+    # bed's frame by two BoomerAMG cycles.  Give them with --penalty lumped --penalty-normals node
+    g.add_argument("--restart", type=int, default=16, help="columns: Krylov vectors before a restart")
+    g.add_argument("--deflate", type=int, default=4,
+                   help="columns: harmonic Ritz vectors kept between the cycles of a solve (flexible GCRO-DR; 0: FGMRES)")
+    g.add_argument("--deflate-recycle", action="store_true",
+                   help="columns, with --deflate: the space kept between the solves of a Newton iteration too")
+    g.add_argument("--coarse", choices=("ilu", "amg", "direct"), default="amg",
+                   help="columns: the collapsed problem by algebraic multigrid (amg), incomplete factorizations of every "
+                        "rank's part (ilu), or (one rank) a factorization on the card")
+    g.add_argument("--coarse-frame", choices=("xyz", "bed"), default="bed",
+                   help="columns: the collapsed problem on u, v and w, or (bed) on the two velocities along the bed")
+    g.add_argument("--coarse-krylov", choices=("cg", "gmres", "none"), default="none",
+                   help="columns: the Krylov method of the collapsed problem (none: --coarse-maxit cycles alone)")
+    g.add_argument("--coarse-maxit", type=int, default=2, help="columns: iterations of a solve of the collapsed problem")
+    g.add_argument("--coarse-rtol", type=float, default=1e-2, help="columns: tolerance of a solve of the collapsed problem")
+    g.add_argument("--rtol-loose", type=float, default=1e-2,
+                   help="columns: the loosest tolerance of a Newton step's linear solve (Eisenstat-Walker forcing)")
+    g.add_argument("--sweeps", type=int, default=1, help="columns: Chebyshev steps on the columns around the collapsed solve")
+    g.add_argument("--smooth-range", type=float, default=30.0, help="columns: the Chebyshev steps' range, top / this")
+    g.add_argument("--schur-every", type=int, default=1, help="columns: Newton steps between new Schur patches")
+    g.add_argument("--setup-every", type=int, default=1,
+                   help="columns: the preconditioner kept for up to this many Newton steps (sooner when it slows)")
+    g.add_argument("--start-from", default=None,
+                   help="the first forward solve starts from the solution saved in this folder (scale.py --save-state, on "
+                        "the same grid with any levels and ranks), taken as one at the starting parameter (--init: start "
+                        "from the run whose friction scale.py's --friction-from took)")
     g.add_argument("--jacobian", choices=("hypre", "galerkin", "auto"), default="hypre",
                    help="cudss: how the Jacobian is made; hypre: each block's triple product and hypre's gluing; "
                         "galerkin: the same matrix through maps made once (fastjac.py; one rank), several times "
@@ -257,8 +289,15 @@ class Run:
                               eps_strain=getattr(a, "eps_strain", 1e-5))
         if a.solver == "columns":
             import matrixfree
-            self.pb.solver = matrixfree.ColumnStokes(self.pb, rtol=a.krylov_rtol, forcing=True, restart=80,
-                                                     coarse="direct" if self.comm.size == 1 and st.have_cudss() else "ilu")
+            self.pb.solver = matrixfree.ColumnStokes(
+                self.pb, rtol=a.krylov_rtol, maxit=a.krylov_maxit, forcing=True, rtol_loose=a.rtol_loose,
+                restart=a.restart, coarse=a.coarse, coarse_frame=a.coarse_frame, coarse_krylov=a.coarse_krylov,
+                coarse_maxit=a.coarse_maxit, coarse_rtol=a.coarse_rtol, sweeps=a.sweeps, smooth_range=a.smooth_range,
+                schur_every=a.schur_every, setup_every=a.setup_every, deflate=a.deflate,
+                deflate_recycle=a.deflate_recycle)
+            # BoomerAMG settings of the collapsed problem, as scale.py's (matrixfree._amg_options)
+            self.pb.solver.amg_extra = os.environ.get("HM_COLLAPSED_AMG_FINE", "")
+        self._warm = None
         self.pb.forward_rtol = a.forward_rtol
         self.pb.jacobian_route = getattr(a, "jacobian", "hypre")
         self.fhalf = a.friction_order == 2                # the friction has dofs half way between the grid's nodes
@@ -267,6 +306,54 @@ class Run:
             self.sizes["adapted"] = self.cols.summary()
         self.dump("sizes.json", self.sizes)
         self.say("icesheet: %s" % json.dumps({k: v for k, v in self.sizes.items() if k != "grid"}))
+
+    def warm_start(self, m):
+        """With ``--start-from``, once: the next forward solve starts from the solution saved
+        there (``scale.py --save-state``), interpolated along the columns to this mesh's levels
+        and taken as one at the parameter ``m``.  The files of a run on other ranks are read
+        whole and this rank's columns taken from them (scale.py's ``read_state``)."""
+        a, pb, comm = self.a, self.pb, self.comm
+        if not getattr(a, "start_from", None) or self._warm is not None:
+            return
+        import hippymfem as hm
+        from scale import column_interpolate
+
+        folder = a.start_from
+        X2, X1 = hm.FunctionSpace.H1(pb.mesh, pb.order).coordinates(), pb.Vs.coordinates()
+        own = os.path.join(folder, "state_r%04d_of%04d.npz" % (comm.rank, comm.size))
+        files = [own] if os.path.exists(own) else sorted(glob.glob(os.path.join(folder, "state_r*_of*.npz")))
+        if not files:
+            raise SystemExit("no solution saved in %s" % folder)
+
+        def keys(X):
+            # a column by its horizontal position (km, to 0.1 m as column_interpolate)
+            ix = np.rint(X[:, 0] * 1e4).astype(np.int64) + (1 << 26)
+            iy = np.rint(X[:, 1] * 1e4).astype(np.int64) + (1 << 26)
+            return (ix << 27) + iy
+
+        mine2, mine1 = np.unique(keys(X2)), np.unique(keys(X1))
+        got = {"X2": [], "u": [], "X1": [], "p": []}
+        nz = None
+        for f in files:
+            with np.load(f) as z:
+                # (a solution of a refined mesh fits where its columns are this mesh's: the check below)
+                m2, m1 = np.isin(keys(z["X2"]), mine2), np.isin(keys(z["X1"]), mine1)
+                got["X2"].append(z["X2"][m2])
+                got["u"].append(z["u"][:, m2])
+                got["X1"].append(z["X1"][m1])
+                got["p"].append(z["p"][m1])
+                nz = int(z["nz"])
+        z = {k: np.concatenate(v, axis=1 if k == "u" else 0) for k, v in got.items()}
+        if not (np.array_equal(np.unique(keys(z["X2"])), mine2) and np.array_equal(np.unique(keys(z["X1"])), mine1)):
+            raise RuntimeError("the solution in %s does not hold this rank's columns" % folder)
+        u0, p0, s0 = pb.Vv.vector(), pb.Vs.vector(), pb.generate_state()
+        u0.array.reshape(3, -1)[:] = column_interpolate(z["X2"], z["u"], X2, pb.order)
+        p0.array[:] = column_interpolate(z["X1"], z["p"][None], X1, 1)[0]
+        pb.join(u0, p0, s0)
+        pb.start_from([s0, m, None])
+        self._warm = folder
+        self.say("forward: the first solve starts from the solution in %s (%d levels, %d files), interpolated along "
+                 "the columns" % (folder, nz, len(files)))
 
     def late(self, ahead=0.0):
         """Whether the time limit will have passed ``ahead`` seconds from now, or a STOP
@@ -623,6 +710,64 @@ def stage_verify(R, model, prior):
     return dict(fd=rows, hessian_symmetry=sym)
 
 
+def stage_deriv(R, model, prior, z):
+    """What the inversion's derivatives cost at its starting point (``--init``), each solve
+    with its Krylov iterations, time and the residual it reached: the forward solve; the
+    gradient, an adjoint solve whose source is the misfit's (the noise-weighted one of the
+    data); and one Gauss-Newton Hessian action along the first direction of Newton-CG, the
+    gradient preconditioned by the prior (``R^-1 g``), two incremental solves."""
+    import hippymfem as hm
+    from hippymfem.modeling.variables import ADJOINT, PARAMETER, STATE
+
+    pb, sv = R.pb, R.pb.solver
+    m0 = initial_guess(R, model, prior, z)
+    R.warm_start(m0)
+    x = model.generate_vector()
+    x[PARAMETER] = m0
+    rec = {}
+
+    def piece(name, n0, t0, newton0=None, **more):
+        its = [int(i) for i in getattr(sv, "iterations", [])[n0:]]
+        got = [float(r) for r in getattr(sv, "reached", [])[n0:]]
+        maxit = getattr(sv, "maxit", None)
+        rec[name] = dict(seconds=time.time() - t0, krylov=its, reached=got,
+                         capped=bool(maxit and any(i >= maxit for i in its)), **more)
+        if newton0 is not None:
+            rec[name]["newton"] = pb.counters["newton"] - newton0
+        R.say("deriv: %s in %.1f s; Krylov %s; reached %s%s"
+              % (name, rec[name]["seconds"], its if len(its) <= 12 else "%d solves, %d in all" % (len(its), sum(its)),
+                 ", ".join("%.1e" % r for r in got[-4:]) or "-", "; HIT THE CAP" if rec[name]["capped"] else ""))
+        R.dump("deriv.json", rec)
+
+    def mark():
+        return len(getattr(sv, "iterations", [])), time.time()
+
+    n0, t0 = mark()
+    k0 = pb.counters["newton"]
+    model.solveFwd(x[STATE], x)
+    c = model.cost(x)
+    piece("forward", n0, t0, newton0=k0, cost=c[0], reg=c[1], misfit=c[2])
+    g = pb.Vm.vector()
+    n0, t0 = mark()
+    model.solveAdj(x[ADJOINT], x)
+    gn = float(model.evalGradientParameter(x, g))
+    piece("gradient", n0, t0, g=gn)
+    d = pb.Vm.vector()
+    prior.Rsolver.solve(d, g)
+    d.scale(-1.0 / max(np.sqrt(d.inner(d)), 1e-300))
+    n0, t0 = mark()
+    model.setPointForHessianEvaluations(x, gauss_newton_approx=True)
+    piece("hessian_setup", n0, t0)
+    H = hm.ReducedHessian(model, misfit_only=True)
+    hd = pb.Vm.vector()
+    n0, t0 = mark()
+    H.mult(d, hd)
+    piece("hessian_action", n0, t0, dHd=float(hd.inner(d)))
+    rec["solver"] = sv.describe() if hasattr(sv, "describe") else None
+    R.dump("deriv.json", rec)
+    return rec
+
+
 # ------------------------------------------------------------- the MAP point
 def initial_guess(R, model, prior, z):
     """Where Gauss-Newton starts (``--init``)."""
@@ -657,6 +802,7 @@ def initial_guess(R, model, prior, z):
     have = keys[rows] == mine
     obs = np.hypot(z["d"][rows, 0], z["d"][rows, 1])
     lo, hi, floor = np.log(1e-3), np.log(1e4), 1e-4               # MPa a/km; 0.1 m/a
+    R.warm_start(m0)
     x = model.generate_vector()
     best, best_cost, worse = m0.copy(), np.inf, 0
     for it in range(int(a.init.split(":")[1]) + 1):
@@ -720,6 +866,7 @@ def stage_map_local(R, model, prior, z):
         R.say("map: resuming after %d iterations" % len(hist["iterations"]))
     else:
         m = initial_guess(R, model, prior, z)
+    R.warm_start(m)
     files = sorted(glob.glob(os.path.join(a.local_from or "", "local_reach*.npz")))
     if not files:
         raise SystemExit("--map-solver local needs --local-from, the folder of a run with --hessian local")
@@ -816,6 +963,7 @@ def stage_map(R, model, prior, z):
         R.say("map: resuming after %d Gauss-Newton iterations" % len(hist["iterations"]))
     else:
         m0 = initial_guess(R, model, prior, z)
+    R.warm_start(m0)
     n_base = len(hist["iterations"])
     last = hist["iterations"][-1] if n_base else dict(seconds=0.0, cg=0)
     if a.max_newton == 0:
@@ -1235,7 +1383,11 @@ def sample_predictions(R, prior, x, post):
 #: same when a folder is taken up again
 RUN_ONLY = ("out", "stages", "time_limit", "solver", "factors", "jacobian", "init", "max_newton", "cg_max", "rtol", "g_ref", "block",
             "max_cols", "var_samples", "nsamples", "qoi_samples", "qoi_share", "hessian", "reach", "local_solver",
-            "krylov_rtol", "map_solver", "local_from", "local_share", "draws", "forward_rtol")
+            "krylov_rtol", "map_solver", "local_from", "local_share", "draws", "forward_rtol",
+            # the matrix-free solver's settings and where its first solve starts: not the problem's
+            "krylov_maxit", "restart", "deflate", "deflate_recycle", "coarse", "coarse_frame", "coarse_krylov",
+            "coarse_maxit", "coarse_rtol", "rtol_loose", "sweeps", "smooth_range", "schur_every", "setup_every",
+            "start_from")
 
 
 def stop_requested(out):
@@ -1266,6 +1418,8 @@ def main(argv=None):
     summary = dict(args=vars(a), sizes=R.sizes, prior=R.prior)
     if "verify" in stages:
         summary["verify"] = stage_verify(R, model, prior)
+    if "deriv" in stages:
+        summary["deriv"] = stage_deriv(R, model, prior, z)
     x = d = U = post = None
     if any(s in stages for s in ("map", "eig", "post", "qoi")):
         x, summary["map"] = (stage_map_local if a.map_solver == "local" else stage_map)(R, model, prior, z)
