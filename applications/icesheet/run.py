@@ -192,6 +192,20 @@ def parse(argv=None):
                    help="columns: harmonic Ritz vectors kept between the cycles of a solve (flexible GCRO-DR; 0: FGMRES)")
     g.add_argument("--deflate-recycle", action="store_true",
                    help="columns, with --deflate: the space kept between the solves of a Newton iteration too")
+    g.add_argument("--hessian-recycle", type=int, default=0,
+                   help="columns: keep this many harmonic Ritz vectors between the solves with one linearization "
+                        "point's Jacobian (the gradient's adjoint solve, Newton-CG's and the posterior's incremental "
+                        "solves) and start afresh at each new point; the forward solves keep --deflate without "
+                        "recycling (0: off; at 2 km, 8 made two Newton-CG steps 26 %% faster; 12 and 16 do not fit "
+                        "on 96 GB cards there)")
+    g.add_argument("--deriv-cg", type=int, default=0,
+                   help="the deriv stage: this many steps of Newton-CG's first inner solve (the Gauss-Newton Hessian "
+                        "with the prior, preconditioned by R^-1, from 0; incremental solves at --cg-incremental-rtol) "
+                        "in place of its single Hessian action, each action's two incremental solves recorded")
+    g.add_argument("--deriv-variants", default="",
+                   help="the deriv stage's CG steps (--deriv-cg) once with each of these Krylov settings, comma-separated: "
+                        "K (flexible GCRO-DR keeping K harmonic Ritz vectors between the cycles of a solve; 0: FGMRES), "
+                        "Kr (and recycled from each solve to the next, GCRO-DR's recycling); e.g. 8r,16r,4")
     g.add_argument("--coarse", choices=("ilu", "amg", "direct"), default="amg",
                    help="columns: the collapsed problem by algebraic multigrid (amg), incomplete factorizations of every "
                         "rank's part (ilu), or (one rank) a factorization on the card")
@@ -302,6 +316,7 @@ class Run:
                 deflate_recycle=a.deflate_recycle)
             # BoomerAMG settings of the collapsed problem, as scale.py's (matrixfree._amg_options)
             self.pb.solver.amg_extra = os.environ.get("HM_COLLAPSED_AMG_FINE", "")
+            self.pb.hessian_recycle = int(getattr(a, "hessian_recycle", 0) or 0)
         self._warm = None
         self.pb.forward_rtol = a.forward_rtol
         self.pb.jacobian_route = getattr(a, "jacobian", "hypre")
@@ -763,12 +778,18 @@ def stage_deriv(R, model, prior, z):
     n0, t0 = mark()
     model.setPointForHessianEvaluations(x, gauss_newton_approx=True)
     piece("hessian_setup", n0, t0)
+    tol = getattr(R.a, "cg_incremental_rtol", None)
+    ncg = int(getattr(R.a, "deriv_cg", 0) or 0)
+    if ncg:
+        rec["cg"] = _deriv_cg(R, model, prior, g, ncg, tol, piece, mark)
+        rec["solver"] = sv.describe() if hasattr(sv, "describe") else None
+        R.dump("deriv.json", rec)
+        return rec
     H = hm.ReducedHessian(model, misfit_only=True)
     hd = pb.Vm.vector()
     n0, t0 = mark()
     H.mult(d, hd)
     piece("hessian_action", n0, t0, dHd=float(hd.inner(d)))
-    tol = getattr(R.a, "cg_incremental_rtol", None)
     if tol:
         # the same action with the incremental solves stopped at --cg-incremental-rtol (Newton-CG's early steps)
         H.set_accuracy(tol)
@@ -782,6 +803,68 @@ def stage_deriv(R, model, prior, z):
     rec["solver"] = sv.describe() if hasattr(sv, "describe") else None
     R.dump("deriv.json", rec)
     return rec
+
+
+def _deriv_cg(R, model, prior, g, ncg, tol, piece, mark):
+    """``ncg`` steps of Newton-CG's first inner solve at the deriv point, once for each of ``--deriv-variants``: the
+    Gauss-Newton Hessian with the prior's part, ``H p = -g`` from 0, preconditioned by ``R^-1`` (the library's CG
+    without its reorthogonalization), so the right-hand sides of the incremental solves are an inversion's own.
+    Each action is a piece ``cg_<variant>_<k>`` with its two solves, ``p^T H p`` and the preconditioned residual
+    of CG; the same numbers in every variant tell that a variant's solves were as accurate."""
+    import re
+    import hippymfem as hm
+
+    pb, sv = R.pb, R.pb.solver
+    variants = [v.strip() for v in (getattr(R.a, "deriv_variants", "") or "").split(",") if v.strip()] or [""]
+    saved = (sv.deflate, sv.deflate_recycle)
+    hr = int(getattr(pb, "hessian_recycle", 0) or 0)
+    out = {}
+    for v in variants:
+        pb.hessian_recycle = 0 if v else hr              # a variant sets the solver itself
+        if v:
+            mt = re.fullmatch(r"(\d+)(r?)", v)
+            if mt is None:
+                raise ValueError("--deriv-variants: %r is not K or Kr" % v)
+            sv.deflate, sv.deflate_recycle = int(mt.group(1)), mt.group(2) == "r"
+        else:
+            sv.deflate, sv.deflate_recycle = saved
+        sv._defl_U = sv._defl_Ut = None                  # nothing carried over from the solves before
+        name = "cg_%d%s" % (sv.deflate, "r" if sv.deflate_recycle else "") + ("_h%d" % hr if hr and not v else "")
+        R.say("deriv: %s: %d CG steps, deflate %d, recycle %s, incremental rtol %s"
+              % (name, ncg, sv.deflate, sv.deflate_recycle, tol))
+        H = hm.ReducedHessian(model, misfit_only=False)
+        if tol:
+            H.set_accuracy(tol)
+        r = g.copy()
+        r.scale(-1.0)
+        zv = pb.Vm.vector()
+        prior.Rsolver.solve(zv, r)
+        p = zv.copy()
+        rz0 = rz = float(r.inner(zv))
+        steps = []
+        t_all = time.time()
+        for k in range(ncg):
+            hp = pb.Vm.vector()
+            n0, t0 = mark()
+            H.mult(p, hp)
+            php = float(hp.inner(p))
+            alpha = rz / php
+            r.axpy(-alpha, hp)
+            prior.Rsolver.solve(zv, r)
+            rz_new = float(r.inner(zv))
+            piece("%s_%d" % (name, k + 1), n0, t0, deflate=sv.deflate, recycle=sv.deflate_recycle, pHp=php,
+                  cg_rel_res=float(np.sqrt(max(rz_new, 0.0) / rz0)))
+            steps.append("%s_%d" % (name, k + 1))
+            p.scale(rz_new / rz)
+            p.axpy(1.0, zv)
+            rz = rz_new
+        out[name] = dict(steps=steps, seconds=time.time() - t_all)
+        if tol:
+            H.set_accuracy(None)
+    sv.deflate, sv.deflate_recycle = saved
+    sv._defl_U = sv._defl_Ut = None
+    pb.hessian_recycle = hr
+    return out
 
 
 # ------------------------------------------------------------- the MAP point
@@ -1405,7 +1488,7 @@ RUN_ONLY = ("out", "stages", "time_limit", "solver", "factors", "jacobian", "ini
             # the matrix-free solver's settings and where its first solve starts: not the problem's
             "krylov_maxit", "restart", "deflate", "deflate_recycle", "coarse", "coarse_frame", "coarse_krylov",
             "coarse_maxit", "coarse_rtol", "rtol_loose", "sweeps", "smooth_range", "schur_every", "setup_every",
-            "start_from", "cg_incremental_rtol")
+            "start_from", "cg_incremental_rtol", "deriv_cg", "deriv_variants", "hessian_recycle")
 
 
 def stop_requested(out):

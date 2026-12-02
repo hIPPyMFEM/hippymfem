@@ -495,6 +495,12 @@ class IceSheet(PDEProblem):
         self._state0 = None                   # last converged state (warm start)
         self._ck = None                       # checkpoints of the forward solve (set_checkpoint)
         self._lin = None                      # linearization point and its blocks
+        #: with a GCRO-DR solver (matrixfree.ColumnStokes): keep this many harmonic Ritz vectors between the solves
+        #: with one linearization point's Jacobian, the gradient's adjoint solve and the Hessian's incremental solves
+        #: (Newton-CG, a posterior), and start afresh at each new point; the forward solves keep the solver's own
+        #: settings (0: off).  At 2 km, 8 vectors made two Newton-CG steps 26 % faster (2026-12-02)
+        self.hessian_recycle = 0
+        self._recycled = None                 # (U, Ut) of the last such solve at this point
         self._face_tables = {}                # FaceTable of each boundary table, by its id (with the table)
         self.counters = dict(forward=0, newton=0, factorizations=0, solves=0, assemble_s=0.0,
                              factor_s=0.0, solve_s=0.0, adjoint=0, incremental=0)
@@ -995,6 +1001,7 @@ class IceSheet(PDEProblem):
 
     def solveFwd(self, state, x, rtol=None, max_iter=40, continuation=True):
         rtol = self.forward_rtol if rtol is None else rtol
+        self._recycled = None                    # the recycled vectors' memory back to the forward solve
         if self._state0 is None:
             return self._newton(state, x, rtol, max_iter, continuation)
         # from the last converged state; if Newton makes no headway from there (a long step
@@ -1242,6 +1249,7 @@ class IceSheet(PDEProblem):
                 self.solver.rtol = self.solver.rtol_tight       # the adjoint and incremental solves
             # (the rate factor is the parameter's with shelf_rheology: it is kept with the point)
             self._lin = {"key": key, "J": J, "u": u, "p": p, "m3": m3, "B": self.Bfield.copy()}
+            self._recycled = None                               # a new Jacobian: nothing to recycle
         elif getattr(self, "_factored", None) is not self._lin["J"]:
             # a forward solve in between (a line search) factorized another matrix
             self._restore_B()
@@ -1254,10 +1262,50 @@ class IceSheet(PDEProblem):
         if self.shelf_rheology and self._lin is not None:
             self.Bfield.array[:] = self._lin["B"].array
 
+    def _recycling(self):
+        """Whether the adjoint and incremental solves recycle (``hessian_recycle``)."""
+        sv = self.solver
+        return int(self.hessian_recycle or 0) > 0 and hasattr(sv, "deflate_recycle") and hasattr(sv, "_defl_U")
+
+    def _solve_at_point(self, x, b, rtol=None):
+        """``J x = b`` with this point's Jacobian, from the solver's own settings, or (``hessian_recycle``) as
+        GCRO-DR keeping that many vectors from the last solve at this point and for the next; ``rtol``: a looser
+        tolerance than the solver's tight one."""
+        sv = self.solver
+        if not self._recycling():
+            if rtol is None:
+                self._solve(x, b, incremental=True)
+                return
+            t0, tight = time.time(), sv.rtol_tight
+            sv.rtol = float(rtol)
+            try:
+                sv.solve(x, b)
+            finally:
+                sv.rtol = tight
+            self.counters["solves"] += 1
+            self.counters["solve_s"] += time.time() - t0
+            return
+        own = (sv.deflate, sv.deflate_recycle, sv._defl_U, sv._defl_Ut, sv.rtol)
+        t0 = time.time()
+        sv.deflate, sv.deflate_recycle = int(self.hessian_recycle), True
+        sv._defl_U, sv._defl_Ut = self._recycled if self._recycled is not None else (None, None)
+        if rtol is not None:
+            sv.rtol = float(rtol)
+        try:
+            sv.solve(x, b)
+            self._recycled = (sv._defl_U, sv._defl_Ut)
+        finally:
+            sv.deflate, sv.deflate_recycle, sv._defl_U, sv._defl_Ut, sv.rtol = own
+        self.counters["solves"] += 1
+        self.counters["solve_s"] += time.time() - t0
+
     def solveAdj(self, adj, x, adj_rhs):
         self._at(x)
         self.counters["adjoint"] += 1
-        self._solve(adj, adj_rhs)                # J is symmetric
+        if self._recycling():
+            self._solve_at_point(adj, adj_rhs)   # J is symmetric
+        else:
+            self._solve(adj, adj_rhs)
         return adj
 
     def evalGradientParameter(self, x, out):
@@ -1315,17 +1363,8 @@ class IceSheet(PDEProblem):
         self._at_check()                           # the solver holds this point's Jacobian
         self.counters["incremental"] += 1
         tight = getattr(self.solver, "rtol_tight", None)
-        if rel_tolerance and tight is not None and float(rel_tolerance) > tight:
-            t0 = time.time()
-            self.solver.rtol = float(rel_tolerance)
-            try:
-                self.solver.solve(out, rhs)
-            finally:
-                self.solver.rtol = tight
-            self.counters["solves"] += 1
-            self.counters["solve_s"] += time.time() - t0
-            return out
-        self._solve(out, rhs, incremental=True)
+        loose = rel_tolerance and tight is not None and float(rel_tolerance) > tight
+        self._solve_at_point(out, rhs, rtol=float(rel_tolerance) if loose else None)
         return out
 
     def apply_ij(self, i, j, dir, out):
