@@ -7,6 +7,13 @@
 import weakref
 
 
+def _drop(ref, key):
+    """The finalizer of a keyed object: its entry leaves the cache, if the cache is alive."""
+    cache = ref()
+    if cache is not None:
+        cache._data.pop(key, None)
+
+
 class IdentityCache:
     """Values keyed on the identity of objects, plus hashable extras.
 
@@ -17,6 +24,15 @@ class IdentityCache:
     all for the life of the process.  Instead an entry is dropped as soon as any
     object it is keyed on is finalized (``weakref.finalize``), so objects are freed
     when their owners release them.
+
+    The finalizer holds the cache only weakly.  A cached value often refers to its
+    own key (a space's tables to the space, a mesh's batches to the mesh); had the
+    finalizer, which lives in ``weakref.finalize``'s registry for as long as the key
+    does, held the cache's dict, it would have held every value and through them
+    every key, so no key would ever have died and nothing been freed.  A cache that
+    is itself dropped (its owner released) therefore takes its values with it.  A
+    module-level cache whose values refer to their keys keeps them until it is
+    cleared: :func:`~hippymfem.fem.pattern.clear_pattern_cache` clears all of them.
 
     ``objs`` are the identity-keyed objects (``None`` is allowed and keyed as itself);
     ``extra`` is any hashable value that is part of the key by value, such as a
@@ -37,11 +53,12 @@ class IdentityCache:
     def put(self, objs, value, extra=()):
         """Store ``value`` for ``objs`` (and ``extra``); returns ``value``."""
         key = self._key(objs, extra)
+        ref = weakref.ref(self)
         for o in objs:
             if o is None:
                 continue
             try:
-                f = weakref.finalize(o, self._data.pop, key, None)
+                f = weakref.finalize(o, _drop, ref, key)
             except TypeError:
                 raise TypeError("an IdentityCache cannot key on a %s: it does not "
                                 "support weak references" % type(o).__name__)

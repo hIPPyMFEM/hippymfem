@@ -1128,12 +1128,19 @@ def get_pattern(test_space, trial_space, groups):
 
 
 def clear_pattern_cache():
-    """Drop every cached pattern (for tests, and after a mesh is refined)."""
+    """Drop every cached pattern, table, batch and map keyed on a mesh or a space.
+
+    For the tests, after a mesh is refined in place, and between problems built one
+    after another on new meshes and spaces (a moving or remeshed domain).  Some of
+    these module-level caches hold values that refer to their own keys (a vector
+    pattern keeps its space and groups, the boundary batches their mesh), so their
+    entries do not leave when the problem is released: an application that builds
+    a new problem every time step should call this between problems, which frees
+    them; the next problem fills the caches again.
+    """
     _PATTERN_CACHE.clear()
     _VECTOR_CACHE.clear()
-    # Everything keyed on a space goes too.  (A freed space takes its own
-    # IdentityCache entries with it; this is for a refined mesh, whose objects
-    # live on, and for the tests.)
+    # Everything keyed on a space goes too.
     _IDENTITY_P.clear()
     _BOOLEAN_P.clear()
     _ESS_LDOF.clear()
@@ -1147,10 +1154,21 @@ def clear_pattern_cache():
     # left behind, they would hand the next assembly the elements and geometry of the
     # mesh before it.
     from .boundary import clear_boundary_cache
-    from .elementbatch import clear_batch_cache
+    from .elementbatch import clear_batch_cache, clear_table_cache
+    from .facets import clear_facet_cache
 
     clear_batch_cache()
+    clear_table_cache()
     clear_boundary_cache()
+    clear_facet_cache()
+    # the device copies of the groups' tables and geometry, and of the essential
+    # dofs, made on first use (module globals that exist only once used)
+    from . import bcs as _bcs
+    from . import kernel as _kernel
+
+    for cache in (getattr(_kernel, "_SHARED_DEVICE", None), getattr(_bcs, "_HOLDERS", None)):
+        if cache is not None:
+            cache.clear()
 
 
 class VectorPattern(KeepAlive):
