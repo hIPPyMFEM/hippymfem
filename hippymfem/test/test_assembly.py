@@ -2150,6 +2150,70 @@ def test_refinement_clears_batches():
     check("element batches follow a refinement", n == 64, "(%d elements)" % n)
 
 
+def test_problems_in_sequence_are_freed():
+    """A problem built, used and released leaves nothing behind once the caches are cleared.
+
+    An identity cache drops an entry when its key dies, through ``weakref.finalize``.
+    Its finalizer once held the cache's dict, from the finalizer registry, a module
+    global; a value that refers to its key (a space's boundary tables to the space)
+    then kept the key alive for ever, the finalizer never ran, and an application that
+    built a new problem every time step kept every earlier problem's tables and batches
+    (+25 GB of host memory a step and rank for an ice sheet on a 2 km grid).  Checked
+    with the cache alone, then with a mesh and a space through the boundary batches,
+    the tables, the vector patterns and the element batches, followed by
+    ``clear_pattern_cache`` (the module-level caches keep their keys until cleared).
+    """
+    import weakref
+    from hippymfem.common.identitycache import IdentityCache
+    from hippymfem.fem.boundary import get_boundary_batches
+    from hippymfem.fem.elementbatch import get_batches, group_tables
+    from hippymfem.fem.pattern import get_vector_pattern
+
+    if RANK == 0:
+        print("problems built in sequence are freed")
+
+    class Key:
+        pass
+
+    class Value:
+        def __init__(self, key):
+            self.key = key
+
+    class Owner:
+        def __init__(self):
+            self.cache = IdentityCache()
+
+    owner, key = Owner(), Key()
+    owner.cache.put((key,), Value(key))
+    wkey = weakref.ref(key)
+    del owner, key
+    gc.collect()
+    check("a cache whose value keeps its key is freed with its owner", wkey() is None)
+
+    tables = []
+
+    def build_and_drop():
+        pm = make_mesh("quad", 4 * NP)
+        V = FunctionSpace.H1(pm, 2)
+        bb = get_boundary_batches(pm, 4, space=V)
+        tables.extend(weakref.ref(t) for t in bb.tables(V))
+        b = get_batches(pm, 4)
+        for g in b.groups:
+            group_tables(V, g)
+        get_vector_pattern(V, b.groups)
+        return weakref.ref(pm), weakref.ref(V.fes)
+
+    refs = [build_and_drop() for _ in range(3)]
+    clear_pattern_cache()
+    gc.collect()
+    alive = sum(r() is not None for pair in refs for r in pair)
+    check("three meshes and spaces, released and the caches cleared, are freed",
+          alive == 0, "(%d of 6 alive)" % alive)
+    n_tab = sum(r() is not None for r in tables)
+    check("and so are their boundary tables", len(tables) > 0 and n_tab == 0,
+          "(%d of %d alive)" % (n_tab, len(tables)))
+
+
 def test_rank_dependent_chunking():
     """Ranks that disagree on whether their element batch fits (an unbalanced
     partition and a small memory budget) still take the same assembly path: the
@@ -2238,6 +2302,7 @@ def main():
     test_empty_rank_batches()
     test_project_mixed_geometries()
     test_refinement_clears_batches()
+    test_problems_in_sequence_are_freed()
     test_rank_dependent_chunking()
     test_l2_integral_map_refused()
     test_speed()

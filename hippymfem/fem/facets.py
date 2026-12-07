@@ -562,7 +562,7 @@ def clear_facet_cache():
 
     The assembly skeleton and the global dof numbers are cached on the spaces and the
     mesh they were built from, so a refinement that keeps those objects alive must say
-    so; :func:`~hippymfem.fem.pattern.clear_pattern_cache` is the domain counterpart.
+    so; :func:`~hippymfem.fem.pattern.clear_pattern_cache` clears these as well.
     """
     _FACET_BATCHES.clear()
     _FACET_PATTERNS.clear()

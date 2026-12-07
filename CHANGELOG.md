@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixed
+
+- **Identity caches free what they cache.**  The finalizer by which an `IdentityCache`
+  drops an entry when its key dies held the cache's dict, from `weakref.finalize`'s
+  registry; a value that refers to its key (the boundary tables of a space, the batches
+  of a mesh) then kept the key alive, the finalizer never ran, and nothing cached on a
+  mesh or a space was ever freed.  An application that builds a new problem every time
+  step (an ice sheet whose mesh follows its thickness) kept every earlier problem's
+  tables and batches: 3.8 GB of host memory a step and rank on a 5 km grid, 25 GB on a
+  2 km grid, until the node ran out.  The finalizer now holds the cache weakly.
+  `clear_pattern_cache` also clears the table, facet and device caches, so that called
+  between two problems it releases everything cached on the first; some module-level
+  caches keep their keys until it is called (a vector pattern keeps its space).  Test:
+  `test_problems_in_sequence_are_freed` in `test_assembly`.
+
 ### Changed
 
 - **The documentation quotes the measurements of version 0.1.0.**  The README and the GPU
